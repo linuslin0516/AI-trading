@@ -95,6 +95,29 @@ market_scanner:
   min_cooldown_seconds: 600    # 任何 AI 分析後至少冷卻 10 分鐘
   min_analyst_messages: 1       # 至少要有 1 則相關分析師訊息才觸發
 
+# 所長分身：用教學影片蒸餾出來的 playbook，依即時行情發訊號到 Telegram（與跟單模式並行）
+# playbook 由 scripts/ingest_videos.py + scripts/distill_persona.py 產生；檔案不存在時此功能自動停用
+persona_trader:
+  enabled: false   # 2026-11-28 改用下面的 qx_rule_bot（固定規則、不用 AI）
+  # signal：只發訊號，每個訊號附教學依據與開單檢查表，不下單、不設勝率門檻
+  # trade ：訊號經 Telegram 倒數確認後進模擬盤（只限 trading.allowed_symbols，另有風報比 / 信心門檻）
+  mode: "signal"
+  name: "所長"
+  persona_file: "personas/suozhang.md"
+  model: "claude-opus-5-5"
+  symbols:
+    - "BTCUSDT"
+    - "ETHUSDT"
+    - "PAXGUSDT"               # 黃金（PAX Gold 永續合約）
+  interval_seconds: 900        # 每 15 分鐘固定看盤一次
+  min_gap_seconds: 180         # 兩次看盤至少間隔 3 分鐘（含價格觸發）
+  move_trigger_pct: 0.6        # 即時價格自上次看盤波動超過此幅度就提前看盤
+  max_leverage: 25             # 訊號建議槓桿的上限
+  max_position_size: 10.0      # 訊號建議倉位的上限（保證金佔帳戶 %）
+  min_confidence: 65           # 以下兩項只在 mode: trade 生效
+  min_risk_reward: 1.5
+  max_limit_distance_pct: 5.0  # 掛單價離現價上限（%）
+
 # 定時報告設定
 schedule:
   timezone: "America/Los_Angeles"
@@ -143,3 +166,15 @@ logging:
   file: "./logs/system.log"
   max_size_mb: 100
   backup_count: 5
+
+# Q 姐日報方向 × 所長位置（playbook §12 ＋最小止損 0.3%）：固定規則、不用 Claude API，只發 Telegram 訊號
+qx_rule_bot:
+  enabled: true
+  symbol: BTCUSDT
+  risk_pct: 1.0            # 建議每筆最多虧帳戶的幾 %；訊號會換算成「保證金放帳戶的幾 %」
+  leverage: 20             # 只影響要放多少保證金；止損太接近強平時，訊號會提醒降槓桿
+  min_stop_pct: 0.3        # 止損距離至少是價格的 0.3%
+  feed_repo: qxdataminer/daily-feed
+  github_user: linuslin0516   # 本機用 gh 取權杖；Railway 請設環境變數 QX_FEED_TOKEN（只讀這個 repo 的 PAT）
+  kline_url: https://fapi.binance.com/fapi/v1/klines
+  state_file: data/qx_rule_bot.json

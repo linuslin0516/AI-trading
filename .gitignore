@@ -7,3 +7,6 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+
+# 蒸餾出的 playbook 來自付費課程內容，這個 repo 是公開的，不要推上去
+personas/

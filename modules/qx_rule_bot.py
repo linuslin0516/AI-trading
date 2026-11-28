@@ -1,0 +1,287 @@
+"""
+固定規則訊號機器人：Q 姐日報方向 × 所長位置（playbook §12 ＋最小止損 0.3%）。不用 AI、不呼叫 Claude API。
+
+每根 1H K 收盤後找單（規則在 modules/qx_rules.py，和回測 scripts/qx_strategy.py 同一份），
+用即時價格追蹤掛單 → 成交 → 止損／目標，全部用 Telegram 通知；一次只有一筆。
+倉位：每筆最多虧帳戶 risk_pct%；保證金佔帳戶 ＝ risk_pct ÷ 止損距離% ÷ 槓桿。只給比例，不需要知道帳戶金額。
+"""
+
+import asyncio
+import json
+import logging
+import math
+import os
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from modules.qx_feed_client import DIRECTION_ZH, QxFeedClient
+from modules.qx_rules import H, Market, find_order
+
+logger = logging.getLogger(__name__)
+
+try:
+    from zoneinfo import ZoneInfo
+    _LA = ZoneInfo("America/Los_Angeles")
+except Exception:  # Windows 沒有 tzdata 時退回固定 UTC-8
+    _LA = timezone(timedelta(hours=-8))
+
+FEE_PCT = 0.07          # 一進一出手續費估計（掛單 0.02% + 吃單 0.05%）
+MAINT_MARGIN = 0.005    # 估算強平距離用的維持保證金率
+HOLD_HOURS = 24
+
+
+def fmt_t(ts: float) -> str:
+    u = datetime.fromtimestamp(ts, timezone.utc)
+    return f"美西 {u.astimezone(_LA):%m/%d %H:%M}（UTC {u:%m/%d %H:%M}）"
+
+
+def fmt_p(x: float) -> str:
+    return f"{x:,.1f}"
+
+
+class QxRuleBot:
+    def __init__(self, config: dict, price_feed, telegram, clock=None, fetch_bars=None, feed=None):
+        cfg = config.get("qx_rule_bot", {})
+        self.symbol = cfg.get("symbol", "BTCUSDT")
+        self.risk_pct = float(cfg.get("risk_pct", 1.0))
+        self.leverage = int(cfg.get("leverage", 20))
+        self.min_stop_pct = float(cfg.get("min_stop_pct", 0.3))
+        self.kline_url = cfg.get("kline_url", "https://fapi.binance.com/fapi/v1/klines")
+        self.state_file = cfg.get("state_file", os.path.join("data", "qx_rule_bot.json"))
+        self.price_feed = price_feed
+        self.telegram = telegram
+        self.feed = feed or QxFeedClient(cfg.get("feed_repo", "qxdataminer/daily-feed"), cfg.get("github_user"))
+        self.now = clock or (lambda: datetime.now(timezone.utc).timestamp())
+        self._fetch_bars = fetch_bars or self._fetch_bars_http
+        self.order = None
+        self.history = []
+        self.next_id = 1
+        self.last_hour = None
+        self.last_feed_try = 0
+        self.last_weekly = None
+        self._load()
+
+    # ── 狀態 ──
+    def _load(self):
+        if os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, encoding="utf-8") as f:
+                    d = json.load(f)
+                self.order, self.history, self.next_id = d.get("order"), d.get("history", []), d.get("next_id", 1)
+                self.last_weekly = d.get("last_weekly")
+            except (OSError, ValueError) as e:
+                logger.error("cannot read %s: %s", self.state_file, e)
+
+    def _save(self):
+        os.makedirs(os.path.dirname(self.state_file) or ".", exist_ok=True)
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"order": self.order, "history": self.history[-500:], "next_id": self.next_id,
+                       "last_weekly": self.last_weekly}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.state_file)
+
+    async def _send(self, text):
+        logger.info("QX bot message:\n%s", text)
+        if self.telegram:
+            await self.telegram._safe_send(text)
+
+    # ── 資料 ──
+    async def _fetch_bars_http(self, interval, limit):
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get(self.kline_url, params={"symbol": self.symbol, "interval": interval, "limit": limit})
+            r.raise_for_status()
+            raw = r.json()
+        step = 3600 if interval == "1h" else 14400
+        now = self.now()
+        # 只留已收盤的 K
+        return [[k[0] // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
+                for k in raw if k[0] // 1000 + step <= now]
+
+    # ── 主迴圈 ──
+    async def run(self):
+        await self._maybe_refresh_feed(force=True)
+        await self._send(f"🤖 Q 姐 × 所長 固定規則機器人啟動｜{self.symbol}｜建議每筆最多虧帳戶 {self.risk_pct:g}%、"
+                         f"{self.leverage}x 逐倉\n" + self._feed_line())
+        while True:
+            try:
+                await self.step()
+            except Exception:
+                logger.exception("QX bot step failed")
+            await asyncio.sleep(15)
+
+    async def step(self):
+        now = self.now()
+        await self._maybe_refresh_feed()
+        await self._tick(now)
+        hour = int(now // H)
+        if self.last_hour != hour and now - hour * H >= 20:
+            self.last_hour = hour
+            await self._on_hour_close(now)
+        await self._maybe_weekly(now)
+
+    async def _maybe_refresh_feed(self, force=False):
+        now = self.now()
+        today = datetime.fromtimestamp(now + 7 * H, timezone.utc).strftime("%Y-%m-%d")
+        have = self.feed.current and self.feed.current.get("date") == today
+        # 01:30 UTC 之後還沒有今天（UTC+7）的那一期 → 每 30 分鐘抓一次
+        if force or (not have and now - self.last_feed_try >= 1800 and (now % 86400) >= 1.5 * H):
+            self.last_feed_try = now
+            old = (self.feed.current or {}).get("sha")
+            await self.feed.refresh()
+            cur = self.feed.current
+            if cur and cur.get("sha") != old and not force:
+                await self._send("📰 Q 姐日報更新\n" + self._feed_line())
+
+    def _direction(self, now):
+        f = self.feed.valid(now)
+        return f["direction"] if f else None
+
+    def _feed_line(self):
+        f = self.feed.valid(self.now())
+        if not f:
+            return "日報：今天還沒有（或已超過 26 小時）→ 不開新單"
+        d = DIRECTION_ZH.get(f["direction"], f["direction"])
+        action = {"bearish": "只找所長的壓力位做空", "bullish": "只找所長的支撐位做多"}.get(f["direction"], "不開新單")
+        return (f"日報 {f['date']}｜方向層 {d}（燈號 {f.get('light')}，{f.get('bias')}）→ {action}；"
+                f"發布 {fmt_t(f['published'])}")
+
+    # ── 倉位 ──
+    def size(self, entry, stop):
+        """只算比例：保證金要放帳戶的幾 %，打到止損剛好虧帳戶 risk_pct%"""
+        stop_pct = abs(entry - stop) / entry * 100
+        lev = self.leverage
+        liq_pct = (1 / lev - MAINT_MARGIN) * 100
+        warn = ""
+        if stop_pct > 0.8 * liq_pct:
+            lev = max(1, int(80 / (stop_pct + MAINT_MARGIN * 100)))
+            warn = f"\n⚠️ 止損 {stop_pct:.2f}% 太接近 {self.leverage}x 的強平距離（約 {liq_pct:.1f}%），這筆改用 {lev}x"
+        notional_pct = self.risk_pct / stop_pct * 100      # 名目佔帳戶 %
+        return dict(stop_pct=stop_pct, leverage=lev, notional_pct=notional_pct, margin_pct=notional_pct / lev,
+                    fee_pct_acct=notional_pct * FEE_PCT / 100, warn=warn)
+
+    # ── 每根 1H 收盤 ──
+    async def _on_hour_close(self, now):
+        o = self.order
+        if o and o["status"] == "ACTIVE":
+            return
+        direction = self._direction(now)
+        if o and o["status"] == "PENDING":
+            want = "S" if direction == "bearish" else "L" if direction == "bullish" else None
+            if want != o["side"]:
+                await self._close_order("撤單", f"日報方向已變成「{DIRECTION_ZH.get(direction, '無日報')}」")
+                o = None
+            elif o["how"] != "直接掛" and now < o["expiry"]:
+                return   # 等模型的掛單還在有效期內
+        if direction not in ("bearish", "bullish"):
+            if o:
+                await self._close_order("撤單", "沒有可做的方向")
+            return
+        h1 = await self._fetch_bars("1h", 1000)
+        h4 = await self._fetch_bars("4h", 1000)
+        if len(h1) < 300 or len(h4) < 200:
+            logger.warning("QX bot: not enough bars (%d 1h, %d 4h)", len(h1), len(h4))
+            return
+        mk = Market([], h1=h1, h4=h4)
+        new = find_order(mk, len(h1) - 1, direction, self.min_stop_pct)
+        if o:   # 上一小時的直接掛單沒成交
+            if new and new["name"] == o["name"] and abs(new["entry"] - o["entry"]) / o["entry"] < 0.0005:
+                o["expiry"] = now + H     # 同一個位置，續掛一小時，不再通知
+                self._save()
+                return
+            await self._close_order("撤單", "掛單一小時沒成交", silent=True)   # 訊息裡已寫明到期時間
+        if new:
+            await self._place(new, now, direction)
+
+    async def _place(self, new, now, direction):
+        f = self.feed.valid(now) or {}
+        sz = self.size(new["entry"], new["stop"])
+        o = dict(new, id=self.next_id, status="PENDING", placed=now, expiry=now + new["expiry_h"] * H,
+                 direction=direction, feed_date=f.get("date"), **sz)
+        self.next_id += 1
+        self.order = o
+        self._save()
+        short = o["side"] == "S"
+        until = fmt_t(o["expiry"])
+        valid = (f"到 {until} 為止，沒成交就自動取消、不另行通知（建議用 GTD 限時掛單）"
+                 if o["how"] == "直接掛" else f"到 {until} 為止，沒成交會通知撤單")
+        tp_pct = abs(o["tp"] - o["entry"]) / o["entry"] * 100
+        await self._send(
+            f"📡 訊號 #{o['id']}｜{'🔴 做空' if short else '🟢 做多'} {self.symbol}\n"
+            f"進場：{fmt_p(o['entry'])}（限價掛單）\n"
+            f"止損 SL：{fmt_p(o['stop'])}（{'+' if short else '-'}{o['stop_pct']:.2f}%，碰到就全部出場）\n"
+            f"止盈 TP：{fmt_p(o['tp'])}（{'-' if short else '+'}{tp_pct:.2f}%，{o['target_r']:g}R）"
+            f"→ 平 100% 倉位（一次全出，不分段）\n"
+            f"倉位建議：{o['leverage']}x 逐倉，保證金放帳戶的 {o['margin_pct']:.1f}%\n"
+            f"　→ 打到止損約虧帳戶 {self.risk_pct:g}%，打到止盈約賺 {self.risk_pct * o['target_r']:g}%"
+            f"（手續費另計，約帳戶 {o['fee_pct_acct']:.2f}%）{o['warn']}\n"
+            f"有效：{valid}\n"
+            f"所長位置：{o['name']}｜{o['how']}（§12 優先 {o['prio']}）\n"
+            f"規則：沒成交前價格先到止盈就作廢；成交後最多持有 {HOLD_HOURS} 小時，到期以市價平倉\n"
+            + self._feed_line())
+
+    # ── 即時追蹤 ──
+    async def _tick(self, now):
+        o = self.order
+        if not o:
+            return
+        price = self.price_feed.get_price(self.symbol)
+        if price is None or self.price_feed.get_price_age(self.symbol) > 60:
+            return
+        short = o["side"] == "S"
+        if o["status"] == "PENDING":
+            if (short and price >= o["entry"]) or (not short and price <= o["entry"]):
+                o["status"], o["filled"] = "ACTIVE", now
+                self._save()
+                await self._send(f"✅ 訊號 #{o['id']} 已成交 @ {fmt_p(o['entry'])}｜{fmt_t(now)}\n"
+                                 f"止損 {fmt_p(o['stop'])}｜目標 {fmt_p(o['tp'])}")
+            elif (short and price <= o["tp"]) or (not short and price >= o["tp"]):
+                await self._close_order("作廢", "沒成交前價格先到了目標，不追，請撤掉掛單",
+                                        silent=o["how"] == "直接掛")
+            elif o["how"] != "直接掛" and now >= o["expiry"]:
+                await self._close_order("撤單", f"{o['expiry_h']} 小時內沒成交")
+            return
+        if (short and price >= o["stop"]) or (not short and price <= o["stop"]):
+            await self._close_order("止損", f"價格到 {fmt_p(o['stop'])}", exit_price=o["stop"])
+        elif (short and price <= o["tp"]) or (not short and price >= o["tp"]):
+            await self._close_order("目標達成", f"價格到 {fmt_p(o['tp'])}", exit_price=o["tp"])
+        elif now - o["filled"] >= HOLD_HOURS * H:
+            await self._close_order("到期出場", f"持有滿 {HOLD_HOURS} 小時，以現價 {fmt_p(price)} 平倉", exit_price=price)
+
+    async def _close_order(self, outcome, detail, exit_price=None, silent=False):
+        o = self.order
+        if not o:
+            return
+        now = self.now()
+        o["outcome"], o["closed"] = outcome, now
+        if exit_price is not None:
+            sgn = -1 if o["side"] == "S" else 1
+            o["r"] = sgn * (exit_price - o["entry"]) / abs(o["entry"] - o["stop"]) \
+                - FEE_PCT / 100 * o["entry"] / abs(o["entry"] - o["stop"])
+            o["pnl_pct"] = o["r"] * self.risk_pct      # 佔帳戶 %
+        self.history.append(o)
+        self.order = None
+        self._save()
+        if silent:
+            return
+        icon = {"止損": "🛑", "目標達成": "🎯", "到期出場": "⏱"}.get(outcome, "⚪")
+        tail = f"｜{o['r']:+.2f}R（約帳戶 {o['pnl_pct']:+.2f}%，已扣手續費）" if "r" in o else ""
+        await self._send(f"{icon} 訊號 #{o['id']} {outcome}：{detail}{tail}")
+
+    # ── 每週摘要（週一 01:00 UTC）──
+    async def _maybe_weekly(self, now):
+        u = datetime.fromtimestamp(now, timezone.utc)
+        key = u.strftime("%G-W%V")
+        if u.weekday() != 0 or u.hour < 1 or self.last_weekly == key:
+            return
+        self.last_weekly = key
+        self._save()
+        week = [o for o in self.history if o.get("closed", 0) >= now - 7 * 86400]
+        done = [o for o in week if "r" in o]
+        if done:
+            rs = [o["r"] for o in done]
+            body = (f"成交 {len(done)} 筆、勝率 {sum(1 for r in rs if r > 0) / len(rs) * 100:.0f}%、合計 {sum(rs):+.2f}R"
+                    f"（約帳戶 {sum(o['pnl_pct'] for o in done):+.1f}%）")
+        else:
+            body = "這週沒有成交"
+        await self._send(f"📊 週報（{key}）：發出訊號 {len(week)} 筆，{body}\n" + self._feed_line())

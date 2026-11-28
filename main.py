@@ -12,7 +12,10 @@ from modules.ai_analyzer import AIAnalyzer
 from modules.database import Database
 from modules.discord_listener import DiscordListener
 from modules.paper_trader import PaperTrader
+from modules.persona_signal import PersonaSignaler
+from modules.persona_trader import PersonaTrader
 from modules.price_feed import PriceFeed
+from modules.qx_rule_bot import QxRuleBot
 from modules.telegram_notifier import TelegramNotifier
 from utils.helpers import load_config, setup_logging
 
@@ -31,7 +34,14 @@ class TradingBot:
         tz_name = self.config.get("schedule", {}).get("timezone", "UTC")
         self.db = Database(self.config["database"]["path"], tz_name=tz_name)
 
-        symbols = self.config.get("binance", {}).get("symbols", ["BTCUSDT", "ETHUSDT"])
+        symbols = list(self.config.get("binance", {}).get("symbols", ["BTCUSDT", "ETHUSDT"]))
+        persona_cfg = self.config.get("persona_trader", {})
+        if persona_cfg.get("enabled", False):
+            # 分身看的標的（例如黃金）也要有即時價格
+            symbols += [s for s in persona_cfg.get("symbols", []) if s not in symbols]
+        qx_cfg = self.config.get("qx_rule_bot", {})
+        if qx_cfg.get("enabled", False) and qx_cfg.get("symbol", "BTCUSDT") not in symbols:
+            symbols.append(qx_cfg.get("symbol", "BTCUSDT"))
         self.price_feed = PriceFeed(symbols=symbols)
         self.trader = PaperTrader(self.config, self.db, price_feed=self.price_feed)
 
@@ -40,6 +50,20 @@ class TradingBot:
         self.discord = DiscordListener(self.config)
 
         self.discord.set_analysis_callback(self._on_signals_received)
+
+        self.persona = None
+        if persona_cfg.get("enabled", False):
+            if persona_cfg.get("mode", "signal") == "signal":
+                # 只發訊號（附教學依據），不下單
+                self.persona = PersonaSignaler(self.config, self.price_feed, self.telegram)
+            else:
+                self.persona = PersonaTrader(
+                    self.config, self.db, self.trader, self.price_feed,
+                    self.telegram, execute_trade=self._execute_trade,
+                )
+
+        # Q 姐日報 × 所長位置的固定規則機器人（不用 AI）
+        self.qx_bot = QxRuleBot(self.config, self.price_feed, self.telegram) if qx_cfg.get("enabled", False) else None
 
     async def start(self):
         logger.info("Starting services...")
@@ -55,6 +79,11 @@ class TradingBot:
         asyncio.create_task(
             self.trader.monitor_positions(callback=self._on_position_event)
         )
+
+        if self.persona:
+            asyncio.create_task(self.persona.run())
+        if self.qx_bot:
+            asyncio.create_task(self.qx_bot.run())
 
         try:
             logger.info("Starting Discord listener...")
