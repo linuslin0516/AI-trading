@@ -47,7 +47,7 @@ class QxRuleBot:
         self.risk_pct = float(cfg.get("risk_pct", 1.0))
         self.leverage = int(cfg.get("leverage", 20))
         self.min_stop_pct = float(cfg.get("min_stop_pct", 0.3))
-        self.kline_url = cfg.get("kline_url", "https://fapi.binance.com/fapi/v1/klines")
+        self.kline_urls = cfg.get("kline_urls") or [cfg.get("kline_url", "https://fapi.binance.com/fapi/v1/klines")]
         self.state_file = cfg.get("state_file", os.path.join("data", "qx_rule_bot.json"))
         self.price_feed = price_feed
         self.telegram = telegram
@@ -88,10 +88,18 @@ class QxRuleBot:
 
     # ── 資料 ──
     async def _fetch_bars_http(self, interval, limit):
+        raw, last_err = None, None
         async with httpx.AsyncClient(timeout=20.0) as c:
-            r = await c.get(self.kline_url, params={"symbol": self.symbol, "interval": interval, "limit": limit})
-            r.raise_for_status()
-            raw = r.json()
+            for url in self.kline_urls:     # 第一個連不上（例如地區限制）就換下一個
+                try:
+                    r = await c.get(url, params={"symbol": self.symbol, "interval": interval, "limit": limit})
+                    r.raise_for_status()
+                    raw = r.json()
+                    break
+                except Exception as e:
+                    last_err = e
+        if raw is None:
+            raise RuntimeError(f"klines unavailable: {last_err}")
         step = 3600 if interval == "1h" else 14400
         now = self.now()
         # 只留已收盤的 K

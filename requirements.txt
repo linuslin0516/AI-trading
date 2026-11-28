@@ -24,3 +24,6 @@ pyyaml==6.0.1
 requests==2.31.0
 python-dotenv==1.0.0
 aiohttp==3.9.1
+
+# HTTP（Telegram、Q 姐日報、行情）
+httpx>=0.25,<0.26

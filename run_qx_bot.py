@@ -1,0 +1,109 @@
+"""
+只跑「Q 姐日報 × 所長位置」固定規則訊號機器人（不連 Discord、不用 Claude API）。
+
+Railway：設環境變數 BOT_MODE=qx_only，main.py 會改跑這裡；或直接 `python run_qx_bot.py`。
+需要的環境變數：TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID、QX_FEED_TOKEN（只讀 qxdataminer/daily-feed 的 PAT）。
+"""
+
+import asyncio
+import logging
+import os
+import time
+
+import httpx
+from dotenv import load_dotenv
+
+from modules.qx_rule_bot import QxRuleBot
+
+logger = logging.getLogger("qx_only")
+
+# 價格與 K 線來源：先試幣安合約，連不上（例如地區限制 451）就改用幣安公開現貨資料
+PRICE_URLS = ["https://fapi.binance.com/fapi/v1/ticker/price",
+              "https://data-api.binance.vision/api/v3/ticker/price"]
+KLINE_URLS = ["https://fapi.binance.com/fapi/v1/klines",
+              "https://data-api.binance.vision/api/v3/klines"]
+
+
+class PollingPriceFeed:
+    """每 5 秒用 REST 抓一次最新價（只需要一個標的，比 WebSocket 簡單、也不受地區 WS 限制）"""
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.price, self.at, self.source = None, 0.0, None
+
+    def get_price(self, symbol):
+        return self.price
+
+    def get_price_age(self, symbol):
+        return time.time() - self.at if self.at else 1e9
+
+    async def run(self):
+        last_primary_try = 0.0
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            while True:
+                urls = PRICE_URLS
+                if self.source and self.source != PRICE_URLS[0] and time.time() - last_primary_try < 3600:
+                    urls = [self.source]          # 主來源連不上時，一小時才重試一次
+                elif self.source != PRICE_URLS[0]:
+                    last_primary_try = time.time()
+                for url in urls:
+                    try:
+                        r = await c.get(url, params={"symbol": self.symbol})
+                        r.raise_for_status()
+                        self.price, self.at = float(r.json()["price"]), time.time()
+                        if self.source != url:
+                            self.source = url
+                            logger.info("price source: %s", url)
+                        break
+                    except Exception as e:
+                        logger.debug("price %s failed: %s", url, e)
+                await asyncio.sleep(5)
+
+
+class TelegramSender:
+    """只負責發訊息（不 polling），不會跟其他用同一個 bot 的程式搶更新"""
+
+    def __init__(self):
+        self.token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+        self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
+
+    async def _safe_send(self, text):
+        if not self.token or not self.chat_id:
+            logger.warning("Telegram not configured; message not sent")
+            return
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as c:
+                r = await c.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
+                                 json={"chat_id": self.chat_id, "text": text[:4000]})
+                if r.status_code != 200:
+                    logger.error("Telegram send failed: HTTP %s %s", r.status_code, r.text[:200])
+        except Exception as e:
+            logger.error("Telegram send error: %s", e)
+
+
+async def run():
+    import yaml
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    with open("config.yaml", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    cfg = config.setdefault("qx_rule_bot", {})
+    cfg["kline_urls"] = KLINE_URLS
+    price = PollingPriceFeed(cfg.get("symbol", "BTCUSDT"))
+    bot = QxRuleBot(config, price, TelegramSender())
+    asyncio.create_task(price.run())
+    for _ in range(30):            # 等第一筆價格
+        if price.price is not None:
+            break
+        await asyncio.sleep(1)
+    logger.info("starting QX rule bot, price %s from %s", price.price, price.source)
+    await bot.run()
+
+
+def main():
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

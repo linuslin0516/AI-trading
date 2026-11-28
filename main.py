@@ -398,6 +398,12 @@ class TradingBot:
 
 
 def main():
+    import os
+    if os.getenv("BOT_MODE") == "qx_only":
+        # 只跑 Q 姐 × 所長固定規則機器人（Railway 新服務用）
+        from run_qx_bot import main as qx_main
+        qx_main()
+        return
     bot = TradingBot()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
