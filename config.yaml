@@ -171,6 +171,10 @@ logging:
 qx_rule_bot:
   enabled: true
   symbol: BTCUSDT
+  symbols:                 # 每個幣的進場規則在 modules/qx_rules.py 的 SYMBOL_RULES
+    - {symbol: BTCUSDT, role: 主做, state_file: data/qx_rule_bot.json}
+    - {symbol: ETHUSDT, role: 參考, state_file: data/qx_rule_bot_ETHUSDT.json}
+    - {symbol: SOLUSDT, role: 參考, state_file: data/qx_rule_bot_SOLUSDT.json}
   risk_pct: 1.0            # 建議每筆最多虧帳戶的幾 %；訊號會換算成「保證金放帳戶的幾 %」
   leverage: 20             # 只影響要放多少保證金；止損太接近強平時，訊號會提醒降槓桿
   min_stop_pct: 0.3        # 止損距離至少是價格的 0.3%

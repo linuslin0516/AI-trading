@@ -85,3 +85,69 @@ def find_order(mk, i, direction, min_stop_pct=MIN_STOP_PCT):
         return None
     return dict(side=side, prio=prio, name=name, how=how, entry=entry, stop=stop,
                 tp=entry - sgn * tr * risk, target_r=tr, expiry_h=expiry_h)
+
+
+# ── 每個幣各自的規則（2026-11-28，qx_multi.py 挑選＋驗證；只等模型）──
+MODEL_SETS = {"全部 5 種": ("K1", "K2", "K3", "K4", "K5"), "吞沒＋烏雲／刺透": ("K1", "K2"), "只做吞沒": ("K1",)}
+SYMBOL_RULES = {
+    # BTC：第 12 節位置，止損放寬到模型極值外 1 倍 ATR，止盈統一 2R
+    "BTCUSDT": dict(plan="第12節位置", models="全部 5 種", buf=1.0, target=2.0),
+    # ETH：所有關鍵位都算（ETH 反彈常停在第 12 節以外的位置），止盈 2R
+    "ETHUSDT": dict(plan="所有關鍵位", models="全部 5 種", buf=0.5, target=2.0),
+    # SOL：維持原本第 12 節的做法
+    "SOLUSDT": dict(plan="第12節位置", models="全部 5 種", buf=0.5, target="照第12節"),
+}
+DEFAULT_RULES = dict(plan="第12節位置", models="全部 5 種", buf=0.5, target="照第12節")
+
+
+def rules_desc(rules):
+    t = rules["target"]
+    return (f"{rules['plan']}、{rules['models']}模型、止損＝模型極值外 {rules['buf']:g} 倍 ATR、"
+            f"止盈{'照第12節' if t == '照第12節' else f' {t:g}R'}")
+
+
+def find_order_rules(mk, i, direction, rules=None, min_stop_pct=MIN_STOP_PCT):
+    """只等模型：第 i 根 1H 收出所長的反轉模型、且最近 3 根內碰過允許的位置 → 在模型 K 中軸掛單。"""
+    rules = rules or DEFAULT_RULES
+    if direction not in PLAN:
+        return None
+    side = "S" if direction == "bearish" else "L"
+    sgn = 1 if side == "S" else -1
+    atr = mk.atr[i]
+    if atr is None:
+        return None
+    if rules["plan"] == "第12節位置":
+        plan = PLAN[direction]
+    else:
+        names = set(mk.levels(i, side)) | set(mk.levels(i - 1, side))
+        plan = [(1, n, "model", 2.0) for n in sorted(names)]
+    allowed = MODEL_SETS[rules["models"]]
+    models = TOP if side == "S" else BOTTOM
+    got = [d for d in R.detect(mk.h1, i, _P, mk.atr)
+           if d[0] == side and d[1].split()[0] in models and d[1].split()[0][2:] in allowed]
+    if not got:
+        return None
+    _, mname, _, entry, _, extreme = got[0]
+    cand = []
+    for k in range(i - 2, i + 1):
+        lv = mk.levels(k - 1, side)
+        bar, prev = mk.h1[k], mk.h1[k - 1]
+        for prio, name, mode, tr in plan:
+            if mode != "model" or name not in lv:
+                continue
+            L = lv[name]
+            touched = (prev[4] < L <= bar[2] + 0.3 * atr) if side == "S" else (prev[4] > L >= bar[3] - 0.3 * atr)
+            if touched:
+                cand.append((prio, name, tr))
+    if not cand:
+        return None
+    cand.sort(key=lambda x: x[0])
+    prio, name, tr = cand[0]
+    stop = extreme + sgn * rules["buf"] * atr
+    if min_stop_pct and abs(stop - entry) < entry * min_stop_pct / 100:
+        stop = entry + sgn * entry * min_stop_pct / 100
+    if rules["target"] != "照第12節":
+        tr = rules["target"]
+    risk = abs(stop - entry)
+    return dict(side=side, prio=prio, name=name, how=f"等模型（{mname}）", entry=entry, stop=stop,
+                tp=entry - sgn * tr * risk, target_r=tr, expiry_h=12, extreme=extreme, atr=atr)

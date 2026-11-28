@@ -97,15 +97,19 @@ async def run():
         config = yaml.safe_load(f)
     cfg = config.setdefault("qx_rule_bot", {})
     cfg["kline_urls"] = KLINE_URLS
-    price = PollingPriceFeed(cfg.get("symbol", "BTCUSDT"))
-    bot = QxRuleBot(config, price, TelegramSender())
-    asyncio.create_task(price.run())
-    for _ in range(30):            # 等第一筆價格
-        if price.price is not None:
-            break
-        await asyncio.sleep(1)
-    logger.info("starting QX rule bot, price %s from %s", price.price, price.source)
-    await bot.run()
+    syms = cfg.get("symbols") or [{"symbol": cfg.get("symbol", "BTCUSDT"), "role": "主做"}]
+    sender = TelegramSender()
+    bots = []
+    for sc in syms:
+        price = PollingPriceFeed(sc["symbol"])
+        asyncio.create_task(price.run())
+        for _ in range(30):            # 等第一筆價格
+            if price.price is not None:
+                break
+            await asyncio.sleep(1)
+        logger.info("starting QX rule bot %s, price %s from %s", sc["symbol"], price.price, price.source)
+        bots.append(QxRuleBot(config, price, sender, sym_cfg=sc))
+    await asyncio.gather(*(b.run() for b in bots))
 
 
 def main():
