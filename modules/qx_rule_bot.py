@@ -33,7 +33,7 @@ HOLD_HOURS = 24
 
 def fmt_t(ts: float) -> str:
     u = datetime.fromtimestamp(ts, timezone.utc)
-    return f"美西 {u.astimezone(_LA):%m/%d %H:%M}（UTC {u:%m/%d %H:%M}）"
+    return f"美西 {u.astimezone(_LA):%m/%d %H:%M}"
 
 
 def fmt_p(x: float) -> str:
@@ -108,8 +108,16 @@ class QxRuleBot:
         """策略狀態更新：回覆在該筆訊號底下"""
         await self._send(text, reply_to=o.get("msg_id"))
 
+    def _coin(self):
+        return self.symbol.replace("USDT", "")
+
     def _head(self, o):
-        return f"【{self.role}】{self.symbol} #{o['id']} {'做空' if o['side'] == 'S' else '做多'}"
+        tag = "" if self.role == "主做" else "（參考）"
+        return f"{self._coin()} #{o['id']} {'做空' if o['side'] == 'S' else '做多'}{tag}"
+
+    def _dir_short(self):
+        f = self.feed.valid(self.now())
+        return DIRECTION_ZH.get(f["direction"], f["direction"]) if f else "沒有日報"
 
     async def recalc_open_order(self, order_id):
         """把進行中的單改用目前的規則重算止損、止盈（例如規則調整後），並發一則點位更新"""
@@ -128,12 +136,9 @@ class QxRuleBot:
         o.update(stop=new["stop"], tp=new["tp"], target_r=new["target_r"], recalc_done=True,
                  **self.size(o["entry"], new["stop"]))
         self._save()
-        await self._follow(o, f"✏️ 點位更新｜{self._head(o)}（改用新規則：{rules_desc(self.rules)}）\n"
-                              f"止損 SL：{fmt_p(old_stop)} → {fmt_p(o['stop'])}（{o['stop_pct']:.2f}%）\n"
-                              f"止盈 TP：{fmt_p(old_tp)} → {fmt_p(o['tp'])}（{o['target_r']:g}R）\n"
-                              f"倉位：照新止損，保證金應放帳戶的 {o['margin_pct']:.1f}%（{o['leverage']}x）才是每筆虧 "
-                              f"{self.risk_pct:g}%；倉位不變的話，打到止損約虧帳戶 "
-                              f"{self.risk_pct * o['stop_pct'] / (abs(o['entry'] - old_stop) / o['entry'] * 100):.2f}%")
+        await self._follow(o, f"✏️ {self._head(o)} 點位更新\n"
+                              f"SL {fmt_p(old_stop)} → {fmt_p(o['stop'])}\n"
+                              f"TP {fmt_p(old_tp)} → {fmt_p(o['tp'])}")
 
     # ── 資料 ──
     async def _fetch_bars_http(self, interval, limit):
@@ -158,8 +163,7 @@ class QxRuleBot:
     # ── 主迴圈 ──
     async def run(self):
         await self._maybe_refresh_feed(force=True)
-        await self._send(f"🤖 【{self.role}】{self.symbol} 機器人啟動｜規則：{rules_desc(self.rules)}｜"
-                         f"建議每筆最多虧帳戶 {self.risk_pct:g}%、{self.leverage}x 逐倉\n" + self._feed_line())
+        await self._send(f"🤖 {self._coin()}{'' if self.role == '主做' else '（參考）'} 上線｜Q 姐日報：{self._dir_short()}")
         for item in os.environ.get("QX_RECALC_IDS", "").split(","):     # 例如 BTCUSDT:1
             if ":" in item and item.split(":")[0].strip() == self.symbol:
                 try:
@@ -194,7 +198,7 @@ class QxRuleBot:
             await self.feed.refresh()
             cur = self.feed.current
             if cur and cur.get("sha") != old and not force:
-                await self._send("📰 Q 姐日報更新\n" + self._feed_line())
+                await self._send(f"📰 Q 姐日報更新（{self._coin()}）：{self._dir_short()}")
 
     def _direction(self, now):
         f = self.feed.valid(now)
@@ -251,7 +255,7 @@ class QxRuleBot:
             if new and new["name"] == o["name"] and abs(new["entry"] - o["entry"]) / o["entry"] < 0.0005:
                 o["expiry"] = now + H     # 同一個位置，續掛一小時
                 self._save()
-                await self._follow(o, f"⏳ 策略仍有效｜{self._head(o)}\n位置沒變，掛單 {fmt_p(o['entry'])} 續掛到 {fmt_t(o['expiry'])}")
+                await self._follow(o, f"⏳ {self._head(o)} 續掛到 {fmt_t(o['expiry'])}")
                 return
             await self._close_order("未進場失效", "一小時內沒成交，位置已經變了（直接掛的單每小時重算）")
         if new:
@@ -271,20 +275,12 @@ class QxRuleBot:
                  if o["how"] == "直接掛" else f"到 {until} 為止")
         tp_pct = abs(o["tp"] - o["entry"]) / o["entry"] * 100
         o["msg_id"] = await self._send(
-            f"📡 【{self.role}】{self.symbol} 訊號 #{o['id']}｜{'🔴 做空' if short else '🟢 做多'}"
-            f"{'（參考用，可以只看不做）' if self.role != '主做' else ''}\n"
-            f"進場：{fmt_p(o['entry'])}（限價掛單）\n"
-            f"止損 SL：{fmt_p(o['stop'])}（{'+' if short else '-'}{o['stop_pct']:.2f}%，碰到就全部出場）\n"
-            f"止盈 TP：{fmt_p(o['tp'])}（{'-' if short else '+'}{tp_pct:.2f}%，{o['target_r']:g}R）"
-            f"→ 平 100% 倉位（一次全出，不分段）\n"
-            f"倉位建議：{o['leverage']}x 逐倉，保證金放帳戶的 {o['margin_pct']:.1f}%\n"
-            f"　→ 打到止損約虧帳戶 {self.risk_pct:g}%，打到止盈約賺 {self.risk_pct * o['target_r']:g}%"
-            f"（手續費另計，約帳戶 {o['fee_pct_acct']:.2f}%）{o['warn']}\n"
-            f"有效：{valid}\n"
-            f"所長位置：{o['name']}｜{o['how']}\n"
-            f"規則：沒成交前價格先到止盈就作廢；成交後最多持有 {HOLD_HOURS} 小時，到期以市價平倉\n"
-            f"之後的進場、止盈、止損、失效都會回覆在這則訊息底下\n"
-            + self._feed_line())
+            f"📡 {self._head(o)}\n"
+            f"進場 {fmt_p(o['entry'])}\n"
+            f"SL {fmt_p(o['stop'])}\n"
+            f"TP {fmt_p(o['tp'])}\n"
+            f"有效到 {fmt_t(o['expiry'])}\n"
+            f"Q 姐日報：{self._dir_short()}")
         self._save()
 
     # ── 即時追蹤 ──
@@ -300,10 +296,7 @@ class QxRuleBot:
             if (short and price >= o["entry"]) or (not short and price <= o["entry"]):
                 o["status"], o["filled"] = "ACTIVE", now
                 self._save()
-                await self._follow(o, f"📍 策略已進場｜{self._head(o)} @ {fmt_p(o['entry'])}\n"
-                                      f"時間：{fmt_t(now)}\n"
-                                      f"接下來：止損 SL {fmt_p(o['stop'])}／止盈 TP {fmt_p(o['tp'])}，"
-                                      f"最晚 {fmt_t(now + HOLD_HOURS * H)} 到期平倉")
+                await self._follow(o, f"📍 {self._head(o)} 已進場 @ {fmt_p(o['entry'])}（{fmt_t(now)}）")
             elif (short and price <= o["tp"]) or (not short and price >= o["tp"]):
                 await self._close_order("未進場失效", f"價格沒回到進場價就先到了止盈 {fmt_p(o['tp'])}，不追")
             elif o["how"] != "直接掛" and now >= o["expiry"]:
@@ -333,14 +326,14 @@ class QxRuleBot:
         self._save()
         icon = {"已止損 SL": "🛑", "已止盈 TP": "🎯", "到期平倉": "⏱"}.get(outcome, "⚪")
         if "r" in o:
-            held = (now - o["filled"]) / H
-            text = (f"{icon} 策略{outcome}｜{self._head(o)}\n"
-                    f"{fmt_p(o['entry'])} → {fmt_p(o['exit_price'])}（{detail}）\n"
-                    f"結果：{o['r']:+.2f}R，約帳戶 {o['pnl_pct']:+.2f}%（已扣手續費）｜持有 {held:.1f} 小時\n"
-                    f"策略結束，等下一個訊號")
+            label = {"已止損 SL": "止損 SL", "已止盈 TP": "止盈 TP", "到期平倉": "到期平倉"}.get(outcome, outcome)
+            text = (f"{icon} {self._head(o)} {label} @ {fmt_p(o['exit_price'])}\n"
+                    f"{o['r']:+.2f}R（帳戶約 {o['pnl_pct']:+.2f}%）")
         else:
-            text = (f"{icon} 策略{outcome}｜{self._head(o)}\n原因：{detail}\n"
-                    f"沒有進場、沒有損益；如果你有掛單，請撤掉")
+            why = {"沒成交前價格先到了止盈": "沒進場就先到 TP", "掛到": "到期沒成交", "日報方向": "日報方向改變",
+                   "沒有可做的方向": "日報方向改變", "一小時內沒成交": "沒成交"}
+            reason = next((v for k, v in why.items() if k in detail), detail)
+            text = f"{icon} {self._head(o)} 失效（{reason}），有掛單請撤掉"
         await self._follow(o, text)
 
     # ── 每週摘要（週一 01:00 UTC）──
@@ -355,8 +348,8 @@ class QxRuleBot:
         done = [o for o in week if "r" in o]
         if done:
             rs = [o["r"] for o in done]
-            body = (f"成交 {len(done)} 筆、勝率 {sum(1 for r in rs if r > 0) / len(rs) * 100:.0f}%、合計 {sum(rs):+.2f}R"
-                    f"（約帳戶 {sum(o['pnl_pct'] for o in done):+.1f}%）")
+            body = (f"{len(done)} 筆、勝率 {sum(1 for r in rs if r > 0) / len(rs) * 100:.0f}%、{sum(rs):+.2f}R"
+                    f"（帳戶約 {sum(o['pnl_pct'] for o in done):+.1f}%）")
         else:
             body = "這週沒有成交"
-        await self._send(f"📊 【{self.role}】{self.symbol} 週報（{key}）：發出訊號 {len(week)} 筆，{body}\n" + self._feed_line())
+        await self._send(f"📊 {self._coin()}{'' if self.role == '主做' else '（參考）'} 週報：{body}｜Q 姐日報：{self._dir_short()}")
