@@ -112,7 +112,7 @@ class QxRuleBot:
         return self.symbol.replace("USDT", "")
 
     def _head(self, o):
-        tag = "" if self.role == "主做" else "（參考）"
+        tag = ""
         return f"{self._coin()} #{o['id']} {'做空' if o['side'] == 'S' else '做多'}{tag}"
 
     def _dir_short(self):
@@ -163,7 +163,7 @@ class QxRuleBot:
     # ── 主迴圈 ──
     async def run(self):
         await self._maybe_refresh_feed(force=True)
-        await self._send(f"🤖 {self._coin()}{'' if self.role == '主做' else '（參考）'} 上線｜Q 姐日報：{self._dir_short()}")
+        await self._send(f"🤖 {self._coin()} 上線｜Q 姐日報：{self._dir_short()}")
         for item in os.environ.get("QX_RECALC_IDS", "").split(","):     # 例如 BTCUSDT:1
             if ":" in item and item.split(":")[0].strip() == self.symbol:
                 try:
@@ -352,4 +352,4 @@ class QxRuleBot:
                     f"（帳戶約 {sum(o['pnl_pct'] for o in done):+.1f}%）")
         else:
             body = "這週沒有成交"
-        await self._send(f"📊 {self._coin()}{'' if self.role == '主做' else '（參考）'} 週報：{body}｜Q 姐日報：{self._dir_short()}")
+        await self._send(f"📊 {self._coin()} 週報：{body}｜Q 姐日報：{self._dir_short()}")
