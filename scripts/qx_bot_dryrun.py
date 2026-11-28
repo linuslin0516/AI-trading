@@ -81,8 +81,9 @@ class Outbox:
     def __init__(self):
         self.msgs = []
 
-    async def _safe_send(self, text):
-        self.msgs.append(text)
+    async def _safe_send(self, text, reply_to=None):
+        self.msgs.append(("↳ 回覆 " + str(reply_to) + "\n" if reply_to else "") + text)
+        return len(self.msgs)
 
 
 async def main():

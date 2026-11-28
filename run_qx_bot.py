@@ -8,6 +8,7 @@ Railway：設環境變數 BOT_MODE=qx_only，main.py 會改跑這裡；或直接
 import asyncio
 import logging
 import os
+import sys
 import time
 
 import httpx
@@ -67,24 +68,30 @@ class TelegramSender:
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
 
-    async def _safe_send(self, text):
+    async def _safe_send(self, text, reply_to=None):
         if not self.token or not self.chat_id:
             logger.warning("Telegram not configured; message not sent")
-            return
+            return None
+        body = {"chat_id": self.chat_id, "text": text[:4000]}
+        if reply_to:
+            body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         try:
             async with httpx.AsyncClient(timeout=15.0) as c:
-                r = await c.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
-                                 json={"chat_id": self.chat_id, "text": text[:4000]})
+                r = await c.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body)
                 if r.status_code != 200:
                     logger.error("Telegram send failed: HTTP %s %s", r.status_code, r.text[:200])
+                    return None
+                return r.json().get("result", {}).get("message_id")
         except Exception as e:
             logger.error("Telegram send error: %s", e)
+            return None
 
 
 async def run():
     import yaml
     load_dotenv()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        stream=sys.stdout)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     with open("config.yaml", encoding="utf-8") as f:
         config = yaml.safe_load(f)
