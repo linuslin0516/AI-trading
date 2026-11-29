@@ -93,7 +93,9 @@ def simulate(mk, t0, side, entry, stop, tp, expiry_h, hold_h=24):
         if (side == "S" and l <= tp) or (side == "L" and h >= tp):
             return ("filled", abs(tp - entry) / risk - FEE * entry / risk, fill, t + 300)
         k += 1
-    c = m5[min(k, len(m5) - 1)][4]
+    if k >= len(m5):      # 資料用完時這筆還沒結束：還在持倉中，不算進成績
+        return ("open", None, fill, m5[-1][0] + 300)
+    c = m5[k][4]
     return ("filled", sgn * (c - entry) / risk - FEE * entry / risk, fill, m5[min(k, len(m5) - 1)][0])
 
 
