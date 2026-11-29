@@ -36,6 +36,12 @@ def fmt_t(ts: float) -> str:
     return f"美西 {u.astimezone(_LA):%m/%d %H:%M}"
 
 
+def max_safe_leverage(entry: float, stop: float) -> int:
+    """爆倉價要比止損再遠 0.2% 以上：1/槓桿 − 0.4% 維持保證金 ≥ 止損距離 + 0.2%（逐倉、幣安最高 125x）"""
+    stop_pct = abs(entry - stop) / entry
+    return max(1, min(125, int(1 / (stop_pct + 0.004 + 0.002))))
+
+
 def fmt_p(x: float) -> str:
     return f"{x:,.1f}"
 
@@ -138,7 +144,8 @@ class QxRuleBot:
         self._save()
         await self._follow(o, f"✏️ {self._head(o)} 點位更新\n"
                               f"SL {fmt_p(old_stop)} → {fmt_p(o['stop'])}\n"
-                              f"TP {fmt_p(old_tp)} → {fmt_p(o['tp'])}")
+                              f"TP {fmt_p(old_tp)} → {fmt_p(o['tp'])}\n"
+                              f"最高槓桿 {max_safe_leverage(o['entry'], o['stop'])}x")
 
     # ── 資料 ──
     async def _fetch_bars_http(self, interval, limit):
@@ -279,6 +286,7 @@ class QxRuleBot:
             f"進場 {fmt_p(o['entry'])}\n"
             f"SL {fmt_p(o['stop'])}\n"
             f"TP {fmt_p(o['tp'])}\n"
+            f"最高槓桿 {max_safe_leverage(o['entry'], o['stop'])}x（逐倉，超過可能在 SL 前爆倉）\n"
             f"有效到 {fmt_t(o['expiry'])}\n"
             f"Q 姐日報：{self._dir_short()}")
         self._save()
