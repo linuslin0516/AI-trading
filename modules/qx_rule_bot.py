@@ -30,7 +30,9 @@ FEE_PCT = 0.07          # 一進一出手續費估計（掛單 0.02% + 吃單 0.
 MAINT_MARGIN = 0.005    # 估算強平距離用的維持保證金率
 HOLD_HOURS = 24
 Q15 = 900
-LIMIT_HOURS = 2         # 15 分鐘確認後的限價單有效時間（和回測相同）
+LIMIT_HOURS = 2         # （限價模式）15 分鐘確認後的限價單有效時間
+ENTRY_15M = "market"    # 2026-11-29 Linus：15 分鐘確認後市價進場（"limit"＝掛 15m 模型中軸）
+CHASE_R = 0.25          # 市價模式：價格已往有利方向跑超過 0.25R 就不要追（使用者手動進場的保護，回測沒有這條）
 CONFIRM_15M = True      # 2026-11-29 Linus：1H 訊號後，價格回到中軸、再等 15 分鐘反轉模型收盤才進場（回測見 scratchpad m15_confirm）
 
 
@@ -415,7 +417,7 @@ class QxRuleBot:
             return
         _, mname, _, mid, _, ext = got[0]
         s = -1 if side == "S" else 1
-        entry = mid                       # 15m 模型 K 中軸掛限價
+        entry = mid if ENTRY_15M == "limit" else b[4]     # 限價：15m 模型中軸；市價：這根 15m 收盤價
         stop = ext - s * self.rules["buf"] * atr15[j]
         if abs(entry - stop) < entry * self.min_stop_pct / 100:
             stop = entry - s * entry * self.min_stop_pct / 100
@@ -423,18 +425,32 @@ class QxRuleBot:
             return
         risk = abs(entry - stop)
         o.update(entry=entry, stop=stop, target_r=abs(o["tp"] - entry) / risk, model15=mname, stage="signal",
-                 how=f"15m 確認（{mname}）", placed=now, expiry=now + LIMIT_HOURS * H, id=self.next_id,
-                 **self.size(entry, stop))
+                 how=f"15m 確認（{mname}）", placed=now, id=self.next_id, **self.size(entry, stop))
         self.next_id += 1
-        self._save()
-        o["msg_id"] = await self._send(
-            f"📡 {self._head(o)}\n"
-            f"限價 {fmt_p(entry)}\n"
-            f"SL {fmt_p(stop)}\n"
-            f"TP {fmt_p(o['tp'])}\n"
-            f"最高槓桿 {max_safe_leverage(entry, stop)}x（逐倉，超過可能在 SL 前爆倉）\n"
-            f"限價單有效到 {fmt_t(o['expiry'])}\n"
-            f"Q 姐日報：{self._dir_short()}")
+        lev = max_safe_leverage(entry, stop)
+        if ENTRY_15M == "limit":
+            o["expiry"] = now + LIMIT_HOURS * H
+            self._save()
+            o["msg_id"] = await self._send(
+                f"📡 {self._head(o)}\n"
+                f"限價 {fmt_p(entry)}\n"
+                f"SL {fmt_p(stop)}\n"
+                f"TP {fmt_p(o['tp'])}\n"
+                f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
+                f"限價單有效到 {fmt_t(o['expiry'])}\n"
+                f"Q 姐日報：{self._dir_short()}")
+        else:
+            chase = entry + s * CHASE_R * risk
+            o.update(status="ACTIVE", filled=now, chase=chase)
+            self._save()
+            o["msg_id"] = await self._send(
+                f"📡 {self._head(o)}｜現在市價進場\n"
+                f"參考價 {fmt_p(entry)}（{'低於' if s == -1 else '高於'} {fmt_p(chase)} 就不要追）\n"
+                f"SL {fmt_p(stop)}\n"
+                f"TP {fmt_p(o['tp'])}\n"
+                f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
+                f"最晚持有到 {fmt_t(now + HOLD_HOURS * H)}\n"
+                f"Q 姐日報：{self._dir_short()}")
         self._save()
 
     async def _close_order(self, outcome, detail, exit_price=None):
