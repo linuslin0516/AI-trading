@@ -76,11 +76,12 @@ class TelegramSender:
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
 
-    async def _safe_send(self, text, reply_to=None):
-        if not self.token or not self.chat_id:
+    async def _safe_send(self, text, reply_to=None, chat_id=None):
+        chat_id = chat_id or self.chat_id
+        if not self.token or not chat_id:
             logger.warning("Telegram not configured; message not sent")
             return None
-        body = {"chat_id": self.chat_id, "text": text[:4000]}
+        body = {"chat_id": chat_id, "text": text[:4000]}
         if reply_to:
             body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         try:

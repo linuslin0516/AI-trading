@@ -80,6 +80,8 @@ class QxRuleBot:
         self.min_stop_pct = float(cfg.get("min_stop_pct", 0.3))
         self.kline_urls = cfg.get("kline_urls") or [cfg.get("kline_url", "https://fapi.binance.com/fapi/v1/klines")]
         self.state_file = sym_cfg.get("state_file", cfg.get("state_file", os.path.join("data", "qx_rule_bot.json")))
+        groups = os.environ.get("TELEGRAM_GROUP_SYMBOLS", "BTCUSDT").replace(" ", "").split(",")
+        self.group_chat = os.environ.get("TELEGRAM_GROUP_CHAT_ID") if self.symbol in groups else None
         self.price_feed = price_feed
         self.telegram = telegram
         self.feed = feed or QxFeedClient(cfg.get("feed_repo", "qxdataminer/daily-feed"), cfg.get("github_user"))
@@ -133,8 +135,25 @@ class QxRuleBot:
             return None
 
     async def _follow(self, o, text):
-        """策略狀態更新：回覆在該筆訊號底下"""
+        """策略狀態更新：回覆在該筆訊號底下；這筆有發到群的話，群裡也回覆一則"""
         await self._send(text, reply_to=o.get("msg_id"))
+        if o.get("g_msg_id"):
+            await self._group(text, reply_to=o["g_msg_id"])
+
+    @staticmethod
+    def _for_group(text):
+        """群組版：拿掉 Q 姐日報的內容（使用條款禁止轉發），只留我們自己算的點位"""
+        lines = [ln for ln in text.split("\n") if not ln.startswith("Q 姐日報")]
+        return "\n".join(lines).replace("Q 姐", "").replace("日報方向改變", "方向改變")
+
+    async def _group(self, text, reply_to=None):
+        if not self.group_chat or not self.telegram:
+            return None
+        try:
+            return await self.telegram._safe_send(self._for_group(text), reply_to=reply_to, chat_id=self.group_chat)
+        except Exception:
+            logger.exception("group send failed")
+            return None
 
     def _coin(self):
         return self.symbol.replace("USDT", "")
@@ -382,15 +401,15 @@ class QxRuleBot:
         tp_pct = abs(o["tp"] - o["entry"]) / o["entry"] * 100
         if o.get("confirm") == "15m":
             model = o["how"].split("（", 1)[-1].rstrip("）").split(" ", 1)[-1]
-            o["msg_id"] = await self._send(
-                f"🔔 {self._head(o)} 預告\n"
-                f"1H {model}成立（{o['name']}）\n"
-                f"等價格回到 {fmt_p(o['zone'])}，15 分鐘收出反轉模型就通知市價進場＋SL\n"
-                f"TP {fmt_p(o['tp'])}\n"
-                f"超過 {fmt_p(o['cancel'])} 就取消\n"
-                f"有效到 {fmt_t(o['expiry'])}\n"
-                f"Q 姐日報：{self._dir_short()}"
-                + self._levels_line())
+            text = (f"🔔 {self._head(o)} 預告\n"
+                    f"1H {model}成立（{o['name']}）\n"
+                    f"等價格回到 {fmt_p(o['zone'])}，15 分鐘收出反轉模型就通知市價進場＋SL\n"
+                    f"TP {fmt_p(o['tp'])}\n"
+                    f"超過 {fmt_p(o['cancel'])} 就取消\n"
+                    f"有效到 {fmt_t(o['expiry'])}\n"
+                    f"Q 姐日報：{self._dir_short()}" + self._levels_line())
+            o["msg_id"] = await self._send(text)
+            o["g_msg_id"] = await self._group(text)
             self._save()
             return
         o["msg_id"] = await self._send(
