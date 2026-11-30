@@ -209,6 +209,12 @@ class QxRuleBot:
                     await self.recalc_open_order(int(item.split(":")[1]))
                 except Exception:
                     logger.exception("recalc failed")
+        patch = os.environ.get("QX_PATCH_ORDER")
+        if patch:
+            try:
+                await self._apply_patch(json.loads(patch))
+            except Exception:
+                logger.exception("order patch failed")
         try:
             await self._check_pending_ema()
         except Exception:
@@ -219,6 +225,25 @@ class QxRuleBot:
             except Exception:
                 logger.exception("QX bot step failed")
             await asyncio.sleep(15)
+
+    async def _apply_patch(self, pt):
+        """一次性改寫進行中的單（例如改照新規則的點位追蹤）。QX_PATCH_ORDER＝JSON：
+        {"key": "...", "symbol": "BTCUSDT", "id": 2, "entry": .., "stop": .., "tp": .., "filled": <unix 秒>, "how": ".."}"""
+        o = self.order
+        if pt.get("symbol") != self.symbol or not o or o.get("id") != pt.get("id") or o.get("patch_key") == pt.get("key"):
+            return
+        for k in ("entry", "stop", "tp", "filled", "how"):
+            if k in pt:
+                o[k] = pt[k]
+        o.update(status="ACTIVE", patch_key=pt.get("key"), target_r=abs(o["tp"] - o["entry"]) / abs(o["entry"] - o["stop"]),
+                 **self.size(o["entry"], o["stop"]))
+        self._save()
+        await self._follow(o, f"✏️ {self._head(o)} 改照新規則追蹤（舊點位不記錄）\n"
+                              f"進場 {fmt_p(o['entry'])}\n"
+                              f"SL {fmt_p(o['stop'])}\n"
+                              f"TP {fmt_p(o['tp'])}\n"
+                              f"最高槓桿 {max_safe_leverage(o['entry'], o['stop'])}x\n"
+                              f"最晚持有到 {fmt_t(o['filled'] + HOLD_HOURS * H)}")
 
     async def _check_pending_ema(self):
         """加 EMA 濾網之前就掛出去、還沒成交的單：用它的信號 K 檢查一次，不符合就作廢"""
