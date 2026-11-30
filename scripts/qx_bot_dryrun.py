@@ -94,11 +94,11 @@ async def main():
     ap.add_argument("--show", type=int, default=0, help="印出前幾則訊息")
     args = ap.parse_args()
     m5 = R.load_5m()
-    h1, h4 = R.aggregate(m5, 3600), R.aggregate(m5, 14400)
+    h1, h4, m15 = R.aggregate(m5, 3600), R.aggregate(m5, 14400), R.aggregate(m5, 900)
     clock, price, out = Clock(), FakePrice(), Outbox()
 
     async def fetch_bars(interval, limit):
-        bars, step = (h1, 3600) if interval == "1h" else (h4, 14400)
+        bars, step = {"1h": (h1, 3600), "4h": (h4, 14400), "15m": (m15, 900)}[interval]
         lo, hi = 0, len(bars)
         while lo < hi:
             mid = (lo + hi) // 2

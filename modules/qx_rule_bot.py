@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from modules.qx_feed_client import DIRECTION_ZH, QxFeedClient
-from modules.qx_rules import H, SYMBOL_RULES, Market, find_order_rules, rules_desc
+from modules.qx_rules import _P, BOTTOM, H, MODEL_SETS, SYMBOL_RULES, TOP, Market, R, find_order_rules, rules_desc
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,8 @@ except Exception:  # Windows 沒有 tzdata 時退回固定 UTC-8
 FEE_PCT = 0.07          # 一進一出手續費估計（掛單 0.02% + 吃單 0.05%）
 MAINT_MARGIN = 0.005    # 估算強平距離用的維持保證金率
 HOLD_HOURS = 24
+Q15 = 900
+CONFIRM_15M = True      # 2026-11-29 Linus：1H 訊號後，價格回到中軸、再等 15 分鐘反轉模型收盤才進場（回測見 scratchpad m15_confirm）
 
 
 def fmt_t(ts: float) -> str:
@@ -172,7 +174,8 @@ class QxRuleBot:
                 try:
                     if "bitget" in url:     # Bitget 合約：最多 1000 根（4H 約只給 90 天、540 根），時間由舊到新
                         r = await c.get(url, params={"symbol": self.symbol, "productType": "USDT-FUTURES",
-                                                     "granularity": interval.upper(), "limit": limit})
+                                                     "granularity": {"1h": "1H", "4h": "4H"}.get(interval, interval),
+                                                     "limit": limit})
                         r.raise_for_status()
                         raw = r.json()["data"]
                     else:
@@ -186,7 +189,7 @@ class QxRuleBot:
                     last_err = e
         if raw is None:
             raise RuntimeError(f"klines unavailable: {last_err}")
-        step = 3600 if interval == "1h" else 14400
+        step = {"1h": 3600, "4h": 14400, "15m": Q15}[interval]
         now = self.now()
         # 只留已收盤的 K
         bars = [[int(float(k[0])) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
@@ -234,6 +237,10 @@ class QxRuleBot:
         now = self.now()
         await self._maybe_refresh_feed()
         await self._tick(now)
+        q = int(now // Q15)
+        if getattr(self, "last_q", None) != q and now - q * Q15 >= 20:
+            self.last_q = q
+            await self._on_15m_close(now)
         hour = int(now // H)
         if self.last_hour != hour and now - hour * H >= 20:
             self.last_hour = hour
@@ -322,6 +329,8 @@ class QxRuleBot:
         sz = self.size(new["entry"], new["stop"])
         o = dict(new, id=self.next_id, status="PENDING", placed=now, expiry=now + new["expiry_h"] * H,
                  direction=direction, feed_date=f.get("date"), **sz)
+        if CONFIRM_15M:
+            o.update(confirm="15m", stage="watch", zone=new["entry"], cancel=new["stop"])
         self.next_id += 1
         self.order = o
         self._save()
@@ -330,6 +339,16 @@ class QxRuleBot:
         valid = (f"到 {until} 為止（直接掛的單每小時重算，位置不變會通知續掛）"
                  if o["how"] == "直接掛" else f"到 {until} 為止")
         tp_pct = abs(o["tp"] - o["entry"]) / o["entry"] * 100
+        if o.get("confirm") == "15m":
+            o["msg_id"] = await self._send(
+                f"📡 {self._head(o)}（等 15 分鐘確認，先不要掛單）\n"
+                f"等價格回到 {fmt_p(o['zone'])}，15 分鐘收出反轉模型才進場，到時會再通知 SL\n"
+                f"TP {fmt_p(o['tp'])}\n"
+                f"超過 {fmt_p(o['cancel'])} 就取消\n"
+                f"有效到 {fmt_t(o['expiry'])}\n"
+                f"Q 姐日報：{self._dir_short()}")
+            self._save()
+            return
         o["msg_id"] = await self._send(
             f"📡 {self._head(o)}\n"
             f"進場 {fmt_p(o['entry'])}\n"
@@ -349,6 +368,18 @@ class QxRuleBot:
         if price is None or self.price_feed.get_price_age(self.symbol) > 60:
             return
         short = o["side"] == "S"
+        if o["status"] == "PENDING" and o.get("confirm") == "15m":
+            if (short and price <= o["tp"]) or (not short and price >= o["tp"]):
+                await self._close_order("未進場失效", f"價格沒等到 15 分鐘確認就先到了止盈 {fmt_p(o['tp'])}，不追")
+            elif o["stage"] == "armed" and ((short and price >= o["cancel"]) or (not short and price <= o["cancel"])):
+                await self._close_order("未進場失效", f"超過取消線 {fmt_p(o['cancel'])}，沒等到 15 分鐘反轉")
+            elif now >= o["expiry"]:
+                await self._close_order("未進場失效", f"到 {fmt_t(o['expiry'])} 都沒等到 15 分鐘確認")
+            elif o["stage"] == "watch" and ((short and price >= o["zone"]) or (not short and price <= o["zone"])):
+                o["stage"], o["touched"] = "armed", now
+                self._save()
+                await self._follow(o, f"👀 {self._head(o)} 回到 {fmt_p(o['zone'])}，開始等 15 分鐘反轉模型")
+            return
         if o["status"] == "PENDING":
             if (short and price >= o["entry"]) or (not short and price <= o["entry"]):
                 o["status"], o["filled"] = "ACTIVE", now
@@ -365,6 +396,44 @@ class QxRuleBot:
             await self._close_order("已止盈 TP", f"價格到 {fmt_p(o['tp'])}", exit_price=o["tp"])
         elif now - o["filled"] >= HOLD_HOURS * H:
             await self._close_order("到期平倉", f"持有滿 {HOLD_HOURS} 小時，以現價 {fmt_p(price)} 平倉", exit_price=price)
+
+    async def _on_15m_close(self, now):
+        """等確認的單：剛收盤的 15m K 是否收出所長的反轉模型（同一套模型清單）→ 收盤價進場、止損放 15m 模型極值外"""
+        o = self.order
+        if not o or o["status"] != "PENDING" or o.get("stage") != "armed":
+            return
+        m15 = await self._fetch_bars("15m", 300)
+        if len(m15) < 50:
+            return
+        j = len(m15) - 1
+        b = m15[j]
+        if b[0] + Q15 <= o["touched"]:
+            return
+        atr15 = R.indicators(m15)[0]
+        side = o["side"]
+        models = TOP if side == "S" else BOTTOM
+        allowed = MODEL_SETS[self.rules["models"]]
+        got = [d for d in R.detect(m15, j, _P, atr15)
+               if d[0] == side and d[1].split()[0] in models and d[1].split()[0][2:] in allowed]
+        if not got or not atr15[j]:
+            return
+        _, mname, _, _, _, ext = got[0]
+        s = -1 if side == "S" else 1
+        entry = b[4]
+        stop = ext - s * self.rules["buf"] * atr15[j]
+        if abs(entry - stop) < entry * self.min_stop_pct / 100:
+            stop = entry - s * entry * self.min_stop_pct / 100
+        if (s == -1 and (stop <= entry or o["tp"] >= entry)) or (s == 1 and (stop >= entry or o["tp"] <= entry)):
+            return
+        risk = abs(entry - stop)
+        o.update(entry=entry, stop=stop, target_r=abs(o["tp"] - entry) / risk, model15=mname,
+                 status="ACTIVE", filled=now, **self.size(entry, stop))
+        self._save()
+        await self._follow(o, f"📍 {self._head(o)} 15 分鐘確認（{mname.split(' ', 1)[-1]}）→ 現在市價進場\n"
+                              f"參考價 {fmt_p(entry)}\n"
+                              f"SL {fmt_p(stop)}\n"
+                              f"TP {fmt_p(o['tp'])}\n"
+                              f"最高槓桿 {max_safe_leverage(entry, stop)}x（逐倉，超過可能在 SL 前爆倉）")
 
     async def _close_order(self, outcome, detail, exit_price=None):
         o = self.order
@@ -387,7 +456,7 @@ class QxRuleBot:
             text = (f"{icon} {self._head(o)} {label} @ {fmt_p(o['exit_price'])}\n"
                     f"{o['r']:+.2f}R（帳戶約 {o['pnl_pct']:+.2f}%）")
         else:
-            why = {"沒成交前價格先到了止盈": "沒進場就先到 TP", "掛到": "到期沒成交", "日報方向": "日報方向改變",
+            why = {"沒成交前價格先到了止盈": "沒進場就先到 TP", "沒等到 15 分鐘確認就先到了止盈": "沒進場就先到 TP", "掛到": "到期沒成交", "日報方向": "日報方向改變",
                    "沒有可做的方向": "日報方向改變", "一小時內沒成交": "沒成交"}
             reason = next((v for k, v in why.items() if k in detail), detail)
             text = f"{icon} {self._head(o)} 失效（{reason}），有掛單請撤掉"
