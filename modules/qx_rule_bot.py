@@ -42,6 +42,23 @@ def max_safe_leverage(entry: float, stop: float) -> int:
     return max(1, min(125, int(1 / (stop_pct + 0.004 + 0.002))))
 
 
+def ema_aligned(h1, i, direction) -> bool:
+    """羅晟的均線組（EMA30/50/100，收盤）在第 i 根 1H 是否和方向同向排列：做空要 30<50<100，做多要 30>50>100
+    （2026-11-29 Linus 決定加上；回測見 scripts/ls_system.py）"""
+    c = [b[4] for b in h1[:i + 1]]
+    e = {}
+    for n in (30, 50, 100):
+        k, v = 2 / (n + 1), None
+        for x in c:
+            v = x if v is None else v + k * (x - v)
+        e[n] = v
+    if direction == "bearish":
+        return e[30] < e[50] < e[100]
+    if direction == "bullish":
+        return e[30] > e[50] > e[100]
+    return False
+
+
 def fmt_p(x: float) -> str:
     return f"{x:,.1f}"
 
@@ -187,12 +204,31 @@ class QxRuleBot:
                     await self.recalc_open_order(int(item.split(":")[1]))
                 except Exception:
                     logger.exception("recalc failed")
+        try:
+            await self._check_pending_ema()
+        except Exception:
+            logger.exception("pending EMA check failed")
         while True:
             try:
                 await self.step()
             except Exception:
                 logger.exception("QX bot step failed")
             await asyncio.sleep(15)
+
+    async def _check_pending_ema(self):
+        """加 EMA 濾網之前就掛出去、還沒成交的單：用它的信號 K 檢查一次，不符合就作廢"""
+        o = self.order
+        if not o or o["status"] != "PENDING" or o.get("ema_checked"):
+            return
+        h1 = await self._fetch_bars("1h", 1000)
+        idx = [k for k in range(len(h1)) if h1[k][0] + H <= o["placed"]]
+        if not idx:
+            return
+        if ema_aligned(h1, idx[-1], o["direction"]):
+            o["ema_checked"] = True
+            self._save()
+            return
+        await self._close_order("未進場失效", "EMA30/50/100 排列和 Q 姐方向不一致，新加的濾網不做這筆")
 
     async def step(self):
         now = self.now()
@@ -268,6 +304,9 @@ class QxRuleBot:
             return
         mk = Market([], h1=h1, h4=h4)
         new = find_order_rules(mk, len(h1) - 1, direction, self.rules, self.min_stop_pct)
+        if new and not ema_aligned(h1, len(h1) - 1, direction):
+            logger.info("QX bot %s: model found but EMA30/50/100 not aligned with %s, skipped", self.symbol, direction)
+            new = None
         if o:   # 上一小時的直接掛單沒成交
             if new and new["name"] == o["name"] and abs(new["entry"] - o["entry"]) / o["entry"] < 0.0005:
                 o["expiry"] = now + H     # 同一個位置，續掛一小時
