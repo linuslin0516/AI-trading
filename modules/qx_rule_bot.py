@@ -153,9 +153,17 @@ class QxRuleBot:
         async with httpx.AsyncClient(timeout=20.0) as c:
             for url in self.kline_urls:     # 第一個連不上（例如地區限制）就換下一個
                 try:
-                    r = await c.get(url, params={"symbol": self.symbol, "interval": interval, "limit": limit})
-                    r.raise_for_status()
-                    raw = r.json()
+                    if "bitget" in url:     # Bitget 合約：最多 1000 根（4H 約只給 90 天、540 根），時間由舊到新
+                        r = await c.get(url, params={"symbol": self.symbol, "productType": "USDT-FUTURES",
+                                                     "granularity": interval.upper(), "limit": limit})
+                        r.raise_for_status()
+                        raw = r.json()["data"]
+                    else:
+                        r = await c.get(url, params={"symbol": self.symbol, "interval": interval, "limit": limit})
+                        r.raise_for_status()
+                        raw = r.json()
+                    if not raw:
+                        raise RuntimeError("empty klines")
                     break
                 except Exception as e:
                     last_err = e
@@ -164,8 +172,10 @@ class QxRuleBot:
         step = 3600 if interval == "1h" else 14400
         now = self.now()
         # 只留已收盤的 K
-        return [[k[0] // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
-                for k in raw if k[0] // 1000 + step <= now]
+        bars = [[int(float(k[0])) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
+                for k in raw]
+        bars.sort(key=lambda b: b[0])
+        return [b for b in bars if b[0] + step <= now]
 
     # ── 主迴圈 ──
     async def run(self):

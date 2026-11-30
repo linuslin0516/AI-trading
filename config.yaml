@@ -180,5 +180,5 @@ qx_rule_bot:
   min_stop_pct: 0.3        # 止損距離至少是價格的 0.3%
   feed_repo: qxdataminer/daily-feed
   github_user: linuslin0516   # 本機用 gh 取權杖；Railway 請設環境變數 QX_FEED_TOKEN（只讀這個 repo 的 PAT）
-  kline_url: https://fapi.binance.com/fapi/v1/klines
+  kline_url: https://api.bitget.com/api/v2/mix/market/candles   # Bitget 合約（run_qx_bot 另有備援清單）
   state_file: data/qx_rule_bot.json

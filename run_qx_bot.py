@@ -18,10 +18,12 @@ from modules.qx_rule_bot import QxRuleBot
 
 logger = logging.getLogger("qx_only")
 
-# 價格與 K 線來源：先試幣安合約，連不上（例如地區限制 451）就改用幣安公開現貨資料
-PRICE_URLS = ["https://fapi.binance.com/fapi/v1/ticker/price",
+# 價格與 K 線來源：用 Bitget USDT 合約（Linus 在 Bitget 下單）；連不上才退到幣安合約、幣安公開現貨
+PRICE_URLS = ["https://api.bitget.com/api/v2/mix/market/ticker",
+              "https://fapi.binance.com/fapi/v1/ticker/price",
               "https://data-api.binance.vision/api/v3/ticker/price"]
-KLINE_URLS = ["https://fapi.binance.com/fapi/v1/klines",
+KLINE_URLS = ["https://api.bitget.com/api/v2/mix/market/candles",
+              "https://fapi.binance.com/fapi/v1/klines",
               "https://data-api.binance.vision/api/v3/klines"]
 
 
@@ -49,9 +51,15 @@ class PollingPriceFeed:
                     last_primary_try = time.time()
                 for url in urls:
                     try:
-                        r = await c.get(url, params={"symbol": self.symbol})
-                        r.raise_for_status()
-                        self.price, self.at = float(r.json()["price"]), time.time()
+                        if "bitget" in url:
+                            r = await c.get(url, params={"symbol": self.symbol, "productType": "USDT-FUTURES"})
+                            r.raise_for_status()
+                            px = float(r.json()["data"][0]["lastPr"])
+                        else:
+                            r = await c.get(url, params={"symbol": self.symbol})
+                            r.raise_for_status()
+                            px = float(r.json()["price"])
+                        self.price, self.at = px, time.time()
                         if self.source != url:
                             self.source = url
                             logger.info("price source: %s", url)
