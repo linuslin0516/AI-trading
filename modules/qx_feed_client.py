@@ -105,7 +105,9 @@ class QxFeedClient:
                             published=int(datetime.strptime(published, "%Y-%m-%dT%H:%M:%SZ")
                                           .replace(tzinfo=timezone.utc).timestamp()),
                             direction=direction, light=s.get("overall_light"), bias=s.get("bias"),
-                            upper=lv.get("key_level_upper"), lower=lv.get("key_level_lower"))
+                            upper=lv.get("key_level_upper"), lower=lv.get("key_level_lower"),
+                            levels={f"{m.get('asset')}:{m.get('name')}": m.get("value")
+                                    for m in (feed.get("metrics") or {}).get("key_levels", [])})
         logger.info("QX feed %s: direction %s", self.current["date"], direction)
         return self.valid()
 

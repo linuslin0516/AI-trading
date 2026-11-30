@@ -64,7 +64,8 @@ def ema_aligned(h1, i, direction) -> bool:
 
 
 def fmt_p(x: float) -> str:
-    return f"{x:,.1f}"
+    """BTC/ETH 一位小數；SOL 這種兩位數價格用兩位小數，不然 SL/TP 會被四捨五入掉"""
+    return f"{x:,.1f}" if abs(x) >= 1000 else f"{x:,.2f}" if abs(x) >= 10 else f"{x:,.4f}"
 
 
 class QxRuleBot:
@@ -141,6 +142,19 @@ class QxRuleBot:
     def _head(self, o):
         tag = ""
         return f"{self._coin()} #{o['id']} {'做空' if o['side'] == 'S' else '做多'}{tag}"
+
+    def _levels_line(self):
+        up, lo = self._q_levels()
+        if up is None and lo is None:
+            return ""
+        return f"｜關鍵位 上 {fmt_p(up) if up else '—'}／下 {fmt_p(lo) if lo else '—'}"
+
+    def _q_levels(self):
+        """Q 姐今天給這個幣的（上方關鍵位, 下方關鍵位）；沒有就 (None, None)"""
+        f = self.feed.valid(self.now()) or {}
+        lv = f.get("levels") or {}
+        coin = self._coin()
+        return lv.get(f"{coin}:key_level_upper"), lv.get(f"{coin}:key_level_lower")
 
     def _dir_short(self):
         f = self.feed.valid(self.now())
@@ -375,7 +389,8 @@ class QxRuleBot:
                 f"TP {fmt_p(o['tp'])}\n"
                 f"超過 {fmt_p(o['cancel'])} 就取消\n"
                 f"有效到 {fmt_t(o['expiry'])}\n"
-                f"Q 姐日報：{self._dir_short()}")
+                f"Q 姐日報：{self._dir_short()}"
+                + self._levels_line())
             self._save()
             return
         o["msg_id"] = await self._send(
@@ -454,6 +469,11 @@ class QxRuleBot:
             stop = entry - s * entry * self.min_stop_pct / 100
         if (s == -1 and (stop <= entry or o["tp"] >= entry)) or (s == 1 and (stop >= entry or o["tp"] <= entry)):
             return
+        up, lo = self._q_levels()
+        if (s == -1 and up and entry > up) or (s == 1 and lo and entry < lo):
+            key = f"上方關鍵位 {fmt_p(up)}" if s == -1 else f"下方關鍵位 {fmt_p(lo)}"
+            await self._close_order("未進場失效", f"價格已越過 Q 姐{key}，不逆著她的關鍵位做")
+            return
         risk = abs(entry - stop)
         o.update(entry=entry, stop=stop, target_r=abs(o["tp"] - entry) / risk, model15=mname, stage="signal",
                  how=f"15m 確認（{mname}）", placed=now, **self.size(entry, stop))
@@ -491,7 +511,8 @@ class QxRuleBot:
             self.order = None
             self._save()
             why = {"先到了止盈": "沒進場就先到 TP", "取消線": "超過取消線", "都沒等到": "到期沒等到 15 分鐘確認",
-                   "日報方向": "日報方向改變", "沒有可做的方向": "日報方向改變", "EMA": "EMA 排列不符"}
+                   "日報方向": "日報方向改變", "沒有可做的方向": "日報方向改變", "EMA": "EMA 排列不符",
+                   "Q 姐上方關鍵位": "已越過 Q 姐上方關鍵位", "Q 姐下方關鍵位": "已跌破 Q 姐下方關鍵位"}
             reason = next((v for k, v in why.items() if k in detail), detail)
             await self._follow(o, f"⚪ {self._head(o)} 預告取消（{reason}），這筆不做")
             return
