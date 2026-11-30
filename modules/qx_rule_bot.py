@@ -32,7 +32,6 @@ HOLD_HOURS = 24
 Q15 = 900
 LIMIT_HOURS = 2         # （限價模式）15 分鐘確認後的限價單有效時間
 ENTRY_15M = "market"    # 2026-11-29 Linus：15 分鐘確認後市價進場（"limit"＝掛 15m 模型中軸）
-CHASE_R = 0.25          # 市價模式：價格已往有利方向跑超過 0.25R 就不要追（使用者手動進場的保護，回測沒有這條）
 CONFIRM_15M = True      # 2026-11-29 Linus：1H 訊號後，價格回到中軸、再等 15 分鐘反轉模型收盤才進場（回測見 scratchpad m15_confirm）
 
 
@@ -333,8 +332,7 @@ class QxRuleBot:
         o = dict(new, id=self.next_id, status="PENDING", placed=now, expiry=now + new["expiry_h"] * H,
                  direction=direction, feed_date=f.get("date"), **sz)
         if CONFIRM_15M:
-            o.update(confirm="15m", stage="watch", zone=new["entry"], cancel=new["stop"], id=None)
-            self.next_id -= 1
+            o.update(confirm="15m", stage="watch", zone=new["entry"], cancel=new["stop"])
         self.next_id += 1
         self.order = o
         self._save()
@@ -344,7 +342,15 @@ class QxRuleBot:
                  if o["how"] == "直接掛" else f"到 {until} 為止")
         tp_pct = abs(o["tp"] - o["entry"]) / o["entry"] * 100
         if o.get("confirm") == "15m":
-            logger.info("QX bot %s: 1H 訊號（%s），背景等回到 %s 後的 15 分鐘確認", self.symbol, o["how"], fmt_p(o["zone"]))
+            model = o["how"].split("（", 1)[-1].rstrip("）").split(" ", 1)[-1]
+            o["msg_id"] = await self._send(
+                f"🔔 {self._head(o)} 預告\n"
+                f"1H {model}成立（{o['name']}）\n"
+                f"等價格回到 {fmt_p(o['zone'])}，15 分鐘收出反轉模型就通知市價進場＋SL\n"
+                f"TP {fmt_p(o['tp'])}\n"
+                f"超過 {fmt_p(o['cancel'])} 就取消\n"
+                f"有效到 {fmt_t(o['expiry'])}\n"
+                f"Q 姐日報：{self._dir_short()}")
             self._save()
             return
         o["msg_id"] = await self._send(
@@ -376,7 +382,7 @@ class QxRuleBot:
             elif o["stage"] == "watch" and ((short and price >= o["zone"]) or (not short and price <= o["zone"])):
                 o["stage"], o["touched"] = "armed", now
                 self._save()
-                logger.info("QX bot %s: 回到 %s，開始等 15 分鐘反轉模型", self.symbol, fmt_p(o["zone"]))
+                await self._follow(o, f"👀 {self._head(o)} 回到 {fmt_p(o['zone'])}，等 15 分鐘反轉模型")
             return
         if o["status"] == "PENDING":
             if (short and price >= o["entry"]) or (not short and price <= o["entry"]):
@@ -425,32 +431,28 @@ class QxRuleBot:
             return
         risk = abs(entry - stop)
         o.update(entry=entry, stop=stop, target_r=abs(o["tp"] - entry) / risk, model15=mname, stage="signal",
-                 how=f"15m 確認（{mname}）", placed=now, id=self.next_id, **self.size(entry, stop))
-        self.next_id += 1
+                 how=f"15m 確認（{mname}）", placed=now, **self.size(entry, stop))
         lev = max_safe_leverage(entry, stop)
         if ENTRY_15M == "limit":
             o["expiry"] = now + LIMIT_HOURS * H
             self._save()
-            o["msg_id"] = await self._send(
-                f"📡 {self._head(o)}\n"
-                f"限價 {fmt_p(entry)}\n"
-                f"SL {fmt_p(stop)}\n"
-                f"TP {fmt_p(o['tp'])}\n"
-                f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
-                f"限價單有效到 {fmt_t(o['expiry'])}\n"
-                f"Q 姐日報：{self._dir_short()}")
+            await self._follow(o,
+                               f"📍 {self._head(o)} 15 分鐘確認（{mname.split(' ', 1)[-1]}）→ 掛限價\n"
+                               f"限價 {fmt_p(entry)}\n"
+                               f"SL {fmt_p(stop)}\n"
+                               f"TP {fmt_p(o['tp'])}\n"
+                               f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
+                               f"限價單有效到 {fmt_t(o['expiry'])}")
         else:
-            chase = entry + s * CHASE_R * risk
-            o.update(status="ACTIVE", filled=now, chase=chase)
+            o.update(status="ACTIVE", filled=now)
             self._save()
-            o["msg_id"] = await self._send(
-                f"📡 {self._head(o)}｜現在市價進場\n"
-                f"參考價 {fmt_p(entry)}（{'低於' if s == -1 else '高於'} {fmt_p(chase)} 就不要追）\n"
-                f"SL {fmt_p(stop)}\n"
-                f"TP {fmt_p(o['tp'])}\n"
-                f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
-                f"最晚持有到 {fmt_t(now + HOLD_HOURS * H)}\n"
-                f"Q 姐日報：{self._dir_short()}")
+            await self._follow(o,
+                               f"📍 {self._head(o)} 15 分鐘確認（{mname.split(' ', 1)[-1]}）→ 現在市價進場\n"
+                               f"參考價 {fmt_p(entry)}\n"
+                               f"SL {fmt_p(stop)}\n"
+                               f"TP {fmt_p(o['tp'])}\n"
+                               f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
+                               f"最晚持有到 {fmt_t(now + HOLD_HOURS * H)}")
         self._save()
 
     async def _close_order(self, outcome, detail, exit_price=None):
@@ -459,11 +461,14 @@ class QxRuleBot:
             return
         now = self.now()
         o["outcome"], o["closed"] = outcome, now
-        if o.get("stage") in ("watch", "armed"):          # 還沒發卡片的觀察單：靜默結束
+        if o.get("stage") in ("watch", "armed"):          # 預告階段結束：還沒進場
             self.history.append(o)
             self.order = None
             self._save()
-            logger.info("QX bot %s: 觀察中的 1H 訊號結束（%s：%s）", self.symbol, outcome, detail)
+            why = {"先到了止盈": "沒進場就先到 TP", "取消線": "超過取消線", "都沒等到": "到期沒等到 15 分鐘確認",
+                   "日報方向": "日報方向改變", "沒有可做的方向": "日報方向改變", "EMA": "EMA 排列不符"}
+            reason = next((v for k, v in why.items() if k in detail), detail)
+            await self._follow(o, f"⚪ {self._head(o)} 預告取消（{reason}），這筆不做")
             return
         if exit_price is not None:
             sgn = -1 if o["side"] == "S" else 1
