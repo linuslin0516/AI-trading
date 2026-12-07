@@ -6,11 +6,14 @@ Railway：設環境變數 BOT_MODE=qx_only，main.py 會改跑這裡；或直接
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
 import time
+from collections import deque
 
+import aiohttp
 import httpx
 from dotenv import load_dotenv
 
@@ -27,12 +30,20 @@ KLINE_URLS = ["https://api.bitget.com/api/v2/mix/market/candles",
               "https://data-api.binance.vision/api/v3/klines"]
 
 
+BITGET_WS = "wss://ws.bitget.com/v2/ws/public"
+
+
 class PollingPriceFeed:
-    """每 5 秒用 REST 抓一次最新價（只需要一個標的，比 WebSocket 簡單、也不受地區 WS 限制）"""
+    """最新價：Bitget 合約 WebSocket 逐筆成交（每一筆成交都收，毫秒級），加上每 5 秒 REST 補底。
+    每個價格都記時間戳，機器人用 range_since() 拿某個時間點之後的最高／最低，快速影線也不會漏。"""
+
+    KEEP_SEC = 900      # 價格歷史保留 15 分鐘
 
     def __init__(self, symbol):
         self.symbol = symbol
         self.price, self.at, self.source = None, 0.0, None
+        self.hist = deque()     # (時間, 價格)
+        self.ws_at = 0.0
 
     def get_price(self, symbol):
         return self.price
@@ -40,7 +51,54 @@ class PollingPriceFeed:
     def get_price_age(self, symbol):
         return time.time() - self.at if self.at else 1e9
 
+    def _add(self, ts, px):
+        self.hist.append((ts, px))
+        while self.hist and self.hist[0][0] < time.time() - self.KEEP_SEC:
+            self.hist.popleft()
+
+    def range_since(self, t0):
+        """t0（秒）之後所有成交的（最低, 最高）；沒有資料回 (None, None)"""
+        ps = [p for t, p in self.hist if t >= t0]
+        return (min(ps), max(ps)) if ps else (None, None)
+
+    async def run_ws(self):
+        """Bitget 公開 WebSocket 逐筆成交；斷線自動重連"""
+        delay = 1
+        while True:
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.ws_connect(BITGET_WS, heartbeat=None, timeout=20) as ws:
+                        await ws.send_str(json.dumps({"op": "subscribe", "args": [
+                            {"instType": "USDT-FUTURES", "channel": "trade", "instId": self.symbol}]}))
+                        logger.info("price ws connected: %s", self.symbol)
+                        delay, last_ping = 1, time.time()
+                        while True:
+                            if time.time() - last_ping >= 25:
+                                await ws.send_str("ping")
+                                last_ping = time.time()
+                            msg = await ws.receive(timeout=40)
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                raise RuntimeError(f"ws closed: {msg.type}")
+                            self.ws_at = time.time()
+                            if msg.data == "pong":
+                                continue
+                            d = json.loads(msg.data)
+                            if d.get("action") != "update":      # snapshot 是訂閱前的舊成交，不用
+                                continue
+                            for tr in d.get("data") or []:
+                                ts, px = int(tr["ts"]) / 1000, float(tr["price"])
+                                self._add(ts, px)
+                                if ts >= self.at:
+                                    self.price, self.at = px, ts
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("price ws %s error: %s, reconnect in %ds", self.symbol, e, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+
     async def run(self):
+        asyncio.create_task(self.run_ws())
         last_primary_try = 0.0
         async with httpx.AsyncClient(timeout=10.0) as c:
             while True:
@@ -59,7 +117,10 @@ class PollingPriceFeed:
                             r = await c.get(url, params={"symbol": self.symbol})
                             r.raise_for_status()
                             px = float(r.json()["price"])
-                        self.price, self.at = px, time.time()
+                        now = time.time()
+                        self._add(now, px)
+                        if time.time() - self.ws_at > 30:   # WebSocket 沒在動時才用 REST 當最新價
+                            self.price, self.at = px, now
                         if self.source != url:
                             self.source = url
                             logger.info("price source: %s", url)

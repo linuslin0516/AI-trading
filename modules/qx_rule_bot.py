@@ -91,6 +91,8 @@ class QxRuleBot:
         self.history = []
         self.next_id = 1
         self.last_hour = None
+        self.last_m1 = None
+        self.last_tick_t = None
         self.last_feed_try = 0
         self.last_weekly = None
         self._load()
@@ -224,7 +226,7 @@ class QxRuleBot:
                     last_err = e
         if raw is None:
             raise RuntimeError(f"klines unavailable: {last_err}")
-        step = {"1h": 3600, "4h": 14400, "15m": Q15}[interval]
+        step = {"1h": 3600, "4h": 14400, "15m": Q15, "1m": 60}[interval]
         now = self.now()
         # 只留已收盤的 K
         bars = [[int(float(k[0])) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
@@ -297,6 +299,13 @@ class QxRuleBot:
         now = self.now()
         await self._maybe_refresh_feed()
         await self._tick(now)
+        m = int(now // 60)
+        if self.order and self.order.get("status") == "ACTIVE" and self.last_m1 != m and now - m * 60 >= 5:
+            self.last_m1 = m
+            try:
+                await self._check_m1(now)
+            except Exception:
+                logger.exception("QX bot %s: 1m check failed", self.symbol)
         q = int(now // Q15)
         if getattr(self, "last_q", None) != q and now - q * Q15 >= 20:
             self.last_q = q
@@ -431,14 +440,22 @@ class QxRuleBot:
         if price is None or self.price_feed.get_price_age(self.symbol) > 60:
             return
         short = o["side"] == "S"
+        # 上次檢查到現在的最高／最低（WebSocket 逐筆成交），快速影線也算碰到
+        since = max(self.last_tick_t or now - 20, o.get("filled") or o.get("placed") or 0)
+        self.last_tick_t = now
+        rng = getattr(self.price_feed, "range_since", None)
+        lo, hi = rng(since) if rng else (None, None)
+        hi = price if hi is None else max(hi, price)
+        lo = price if lo is None else min(lo, price)
+        adv, fav = (hi, lo) if short else (lo, hi)       # 逆向走到哪、順向走到哪
         if o["status"] == "PENDING" and o.get("stage") in ("watch", "armed"):
-            if (short and price <= o["tp"]) or (not short and price >= o["tp"]):
+            if (short and fav <= o["tp"]) or (not short and fav >= o["tp"]):
                 await self._close_order("未進場失效", f"價格沒等到 15 分鐘確認就先到了止盈 {fmt_p(o['tp'])}，不追")
-            elif o["stage"] == "armed" and ((short and price >= o["cancel"]) or (not short and price <= o["cancel"])):
+            elif o["stage"] == "armed" and ((short and adv >= o["cancel"]) or (not short and adv <= o["cancel"])):
                 await self._close_order("未進場失效", f"超過取消線 {fmt_p(o['cancel'])}，沒等到 15 分鐘反轉")
             elif now >= o["expiry"]:
                 await self._close_order("未進場失效", f"到 {fmt_t(o['expiry'])} 都沒等到 15 分鐘確認")
-            elif o["stage"] == "watch" and ((short and price >= o["zone"]) or (not short and price <= o["zone"])):
+            elif o["stage"] == "watch" and ((short and adv >= o["zone"]) or (not short and adv <= o["zone"])):
                 o["stage"], o["touched"] = "armed", now
                 self._save()
                 await self._follow(o, f"👀 {self._head(o)} 回到 {fmt_p(o['zone'])}，等 15 分鐘反轉模型")
@@ -453,12 +470,35 @@ class QxRuleBot:
             elif o["how"] != "直接掛" and now >= o["expiry"]:
                 await self._close_order("未進場失效", f"掛到 {fmt_t(o['expiry'])} 都沒成交")
             return
-        if (short and price >= o["stop"]) or (not short and price <= o["stop"]):
+        if (short and adv >= o["stop"]) or (not short and adv <= o["stop"]):     # 同一段同時碰到 SL、TP → 保守當止損
             await self._close_order("已止損 SL", f"價格到 {fmt_p(o['stop'])}", exit_price=o["stop"])
-        elif (short and price <= o["tp"]) or (not short and price >= o["tp"]):
+        elif (short and fav <= o["tp"]) or (not short and fav >= o["tp"]):
             await self._close_order("已止盈 TP", f"價格到 {fmt_p(o['tp'])}", exit_price=o["tp"])
         elif now - o["filled"] >= HOLD_HOURS * H:
             await self._close_order("到期平倉", f"持有滿 {HOLD_HOURS} 小時，以現價 {fmt_p(price)} 平倉", exit_price=price)
+
+    async def _check_m1(self, now):
+        """持倉中每分鐘補查一次：進場後每根已收盤的 1 分鐘 K，最高／最低碰到 SL 或 TP 就算（WebSocket 斷線也不會漏）"""
+        o = self.order
+        if not o or o["status"] != "ACTIVE":
+            return
+        m1 = await self._fetch_bars("1m", 200)
+        start = max((int(o["filled"]) // 60 + 1) * 60, o.get("m1_ck", 0))
+        short = o["side"] == "S"
+        for b in m1:
+            if b[0] < start:
+                continue
+            adv, fav = (b[2], b[3]) if short else (b[3], b[2])
+            when = f"（{fmt_t(b[0])} 那根 1 分鐘 K 的影線碰到）"
+            if (short and adv >= o["stop"]) or (not short and adv <= o["stop"]):
+                await self._close_order("已止損 SL", f"價格到 {fmt_p(o['stop'])}", exit_price=o["stop"], note=when)
+                return
+            if (short and fav <= o["tp"]) or (not short and fav >= o["tp"]):
+                await self._close_order("已止盈 TP", f"價格到 {fmt_p(o['tp'])}", exit_price=o["tp"], note=when)
+                return
+        if m1:
+            o["m1_ck"] = max(start, m1[-1][0] + 60)
+            self._save()
 
     async def _on_15m_close(self, now):
         """等確認的單：剛收盤的 15m K 是否收出所長的反轉模型（同一套模型清單）→ 收盤價進場、止損放 15m 模型極值外"""
@@ -519,7 +559,7 @@ class QxRuleBot:
                                f"最晚持有到 {fmt_t(now + HOLD_HOURS * H)}")
         self._save()
 
-    async def _close_order(self, outcome, detail, exit_price=None):
+    async def _close_order(self, outcome, detail, exit_price=None, note=""):
         o = self.order
         if not o:
             return
@@ -548,7 +588,7 @@ class QxRuleBot:
         if "r" in o:
             label = {"已止損 SL": "止損 SL", "已止盈 TP": "止盈 TP", "到期平倉": "到期平倉"}.get(outcome, outcome)
             text = (f"{icon} {self._head(o)} {label} @ {fmt_p(o['exit_price'])}\n"
-                    f"{o['r']:+.2f}R（帳戶約 {o['pnl_pct']:+.2f}%）")
+                    f"{o['r']:+.2f}R（帳戶約 {o['pnl_pct']:+.2f}%）" + (f"\n{note}" if note else ""))
         else:
             why = {"沒成交前價格先到了止盈": "沒進場就先到 TP", "沒等到 15 分鐘確認就先到了止盈": "沒進場就先到 TP", "掛到": "到期沒成交", "日報方向": "日報方向改變",
                    "沒有可做的方向": "日報方向改變", "一小時內沒成交": "沒成交"}
