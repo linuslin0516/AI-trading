@@ -172,7 +172,9 @@ qx_rule_bot:
   enabled: true
   symbol: BTCUSDT
   symbols:                 # 每個幣的進場規則在 modules/qx_rules.py 的 SYMBOL_RULES
-    - {symbol: BTCUSDT, role: 主做, state_file: data/qx_rule_bot.json}
+    # BTC 2026-12-19 起：4H 趨勢＋所長關鍵位雙劇本＋Q 姐方向同向才做＋半倉讓利潤跑＋單日虧損上限停手（modules/qx_rule_bot.py 的 P3_PROFILE）
+    # 每筆風險 2%（只有 BTC）；單日停手 4%＝當天連虧 2 筆就停（2026-12-19 Linus）
+    - {symbol: BTCUSDT, role: 主做, state_file: data/qx_rule_bot.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 2.0, daily_loss_limit_pct: 4.0}
     - {symbol: ETHUSDT, role: 參考, state_file: data/qx_rule_bot_ETHUSDT.json}
     - {symbol: SOLUSDT, role: 參考, state_file: data/qx_rule_bot_SOLUSDT.json}
   risk_pct: 1.0            # 建議每筆最多虧帳戶的幾 %；訊號會換算成「保證金放帳戶的幾 %」
