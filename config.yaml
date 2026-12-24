@@ -175,8 +175,10 @@ qx_rule_bot:
     # BTC 2026-12-19 起：4H 趨勢＋所長關鍵位雙劇本＋Q 姐方向同向才做＋半倉讓利潤跑＋單日虧損上限停手（modules/qx_rule_bot.py 的 P3_PROFILE）
     # 每筆風險 2%（只有 BTC）；單日停手 4%＝當天連虧 2 筆就停（2026-12-19 Linus）
     - {symbol: BTCUSDT, role: 主做, state_file: data/qx_rule_bot.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 2.0, daily_loss_limit_pct: 4.0}
-    - {symbol: ETHUSDT, role: 參考, state_file: data/qx_rule_bot_ETHUSDT.json}
-    - {symbol: SOLUSDT, role: 參考, state_file: data/qx_rule_bot_SOLUSDT.json}
+    # ETH/SOL 2026-12-24 起：改跟 BTC 同一套規則（位置設定照各自的 SYMBOL_RULES），每筆風險 1%、單日停手 2%（Linus）
+    # 回放 11/14–12/23：ETH 舊 25 筆 +5.2R → 新 34 筆 +17.0R；SOL 舊 10 筆 +3.4R → 新 20 筆 +10.2R
+    - {symbol: ETHUSDT, role: 參考, state_file: data/qx_rule_bot_ETHUSDT.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 1.0, daily_loss_limit_pct: 2.0}
+    - {symbol: SOLUSDT, role: 參考, state_file: data/qx_rule_bot_SOLUSDT.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 1.0, daily_loss_limit_pct: 2.0}
   risk_pct: 1.0            # 建議每筆最多虧帳戶的幾 %；訊號會換算成「保證金放帳戶的幾 %」
   leverage: 20             # 只影響要放多少保證金；止損太接近強平時，訊號會提醒降槓桿
   min_stop_pct: 0.3        # 止損距離至少是價格的 0.3%
