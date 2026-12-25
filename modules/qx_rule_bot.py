@@ -93,7 +93,7 @@ def fmt_p(x: float) -> str:
 
 
 class QxRuleBot:
-    def __init__(self, config: dict, price_feed, telegram, clock=None, fetch_bars=None, feed=None, sym_cfg=None):
+    def __init__(self, config: dict, price_feed, telegram, clock=None, fetch_bars=None, feed=None, sym_cfg=None, bias=None):
         cfg = config.get("qx_rule_bot", {})
         sym_cfg = sym_cfg or {}
         self.symbol = sym_cfg.get("symbol", cfg.get("symbol", "BTCUSDT"))
@@ -116,6 +116,7 @@ class QxRuleBot:
         self.group_chat = os.environ.get("TELEGRAM_GROUP_CHAT_ID") if self.symbol in groups else None
         self.price_feed = price_feed
         self.telegram = telegram
+        self.bias = bias          # modules/manual_bias.ManualBias：你手動選的方向（有選就取代 4H 均線＋Q 姐兩道濾網）
         self.feed = feed or QxFeedClient(cfg.get("feed_repo", "qxdataminer/daily-feed"), cfg.get("github_user"))
         self.now = clock or (lambda: datetime.now(timezone.utc).timestamp())
         self._fetch_bars = fetch_bars or self._fetch_bars_http
@@ -467,6 +468,16 @@ class QxRuleBot:
         new, direction = (short, "bearish") if short else (long_, "bullish") if long_ else (None, None)
         if not new:
             return
+        mb = self.bias.get(now) if self.bias and self.p3 else None
+        if mb == "none":
+            logger.info("QX bot %s: %s script formed, but you chose no trading today", self.symbol, direction)
+            return
+        if mb:                     # 你手動選了方向：只做那一邊，不看 4H 均線和 Q 姐
+            if mb != direction:
+                logger.info("QX bot %s: %s script formed, but your bias is %s, skipped", self.symbol, direction, mb)
+                return
+            await self._place(new, now, direction, manual=True)
+            return
         if not ema_aligned(h4, len(h4) - 1, direction):
             logger.info("QX bot %s: %s script formed but 4H EMA30/50/100 not aligned, skipped", self.symbol, direction)
             return
@@ -476,14 +487,26 @@ class QxRuleBot:
             return
         await self._place(new, now, direction)
 
-    def _trend_line(self, direction):
+    def _trend_line(self, direction, manual=False):
+        if manual:
+            return f"方向：手動{'看空' if direction == 'bearish' else '看多'}（不看 4H 均線和日報方向）"
         return f"4H 趨勢：{'空頭排列' if direction == 'bearish' else '多頭排列'}"
 
-    async def _place(self, new, now, direction):
+    async def on_bias_change(self, mb):
+        """你改了方向：掛著的預告如果跟新方向不一樣（或選了今天不做）就撤掉；已進場的單照原本 SL／TP"""
+        o = self.order
+        if not o or o["status"] != "PENDING":
+            return
+        want = {"bullish": "L", "bearish": "S"}.get(mb)
+        if mb == "none" or (want and want != o["side"]):
+            from modules.manual_bias import CHOICES
+            await self._close_order("未進場失效", f"你改成{CHOICES[mb]}")
+
+    async def _place(self, new, now, direction, manual=False):
         f = self.feed.valid(now) or {}
         sz = self.size(new["entry"], new["stop"])
         o = dict(new, id=self.next_id, status="PENDING", placed=now, expiry=now + new["expiry_h"] * H,
-                 direction=direction, feed_date=f.get("date"), **sz)
+                 direction=direction, feed_date=f.get("date"), manual_bias=manual, **sz)
         if CONFIRM_15M:
             o.update(confirm="15m", stage="watch", zone=new["entry"], cancel=new["stop"])
         if self.p3:
@@ -505,7 +528,7 @@ class QxRuleBot:
                         f"TP1 {fmt_p(o['tp'])}（到了先平一半）\n"
                         f"超過 {fmt_p(o['cancel'])} 就取消\n"
                         f"有效到 {fmt_t(o['expiry'])}\n"
-                        f"{self._trend_line(direction)}\n"
+                        f"{self._trend_line(direction, manual)}\n"
                         f"Q 姐日報：{self._dir_short()}" + self._levels_line())
             else:
                 text = (f"🔔 {self._head(o)} 預告\n"
