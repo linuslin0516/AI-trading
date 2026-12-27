@@ -103,6 +103,8 @@ class QxRuleBot:
         self.p3 = self.profile == P3_PROFILE
         self.hold_hours = P3_HOLD_HOURS if self.p3 else HOLD_HOURS
         self.daily_loss_limit_pct = float(sym_cfg.get("daily_loss_limit_pct", 2.0)) if self.p3 else None
+        # 2026-12-27 Linus：daily_stop_mode: warn ＝ 虧到上限只提醒、訊號照發；block（預設，回測用）＝ 當天不再開新單
+        self.daily_stop_blocks = cfg.get("daily_stop_mode", "block") != "warn"
         # 2026-12-19 Linus 選定：BTC 劇本方向還要和 Q 姐日報方向一致才發預告（Q 姐中性／沒有日報 → 不發）
         self.require_q_agree = bool(sym_cfg.get("require_q_agree", False)) and self.p3
         self.announced = None
@@ -447,7 +449,7 @@ class QxRuleBot:
         """BTC 新規則：所長關鍵位多空兩套劇本，這根 1H 收出哪邊的模型就用哪邊（兩邊同時出現就不做），
         但要跟 4H EMA30/50/100 排列同向；預告期間不因方向改變撤單；單日虧損到上限就不開新單。"""
         o = self.order
-        if self._daily_stop_active(now):
+        if self.daily_stop_blocks and self._daily_stop_active(now):
             if o and o["status"] == "PENDING":
                 await self._close_order("未進場失效", "今天已達單日虧損上限")
             return
@@ -529,7 +531,7 @@ class QxRuleBot:
                         f"超過 {fmt_p(o['cancel'])} 就取消\n"
                         f"有效到 {fmt_t(o['expiry'])}\n"
                         f"{self._trend_line(direction, manual)}\n"
-                        f"Q 姐日報：{self._dir_short()}" + self._levels_line())
+                        f"Q 姐日報：{self._dir_short()}" + self._levels_line() + self._dstop_note())
             else:
                 text = (f"🔔 {self._head(o)} 預告\n"
                         f"1H {model}成立（{o['name']}）\n"
@@ -537,7 +539,7 @@ class QxRuleBot:
                         f"TP {fmt_p(o['tp'])}\n"
                         f"超過 {fmt_p(o['cancel'])} 就取消\n"
                         f"有效到 {fmt_t(o['expiry'])}\n"
-                        f"Q 姐日報：{self._dir_short()}" + self._levels_line())
+                        f"Q 姐日報：{self._dir_short()}" + self._levels_line() + self._dstop_note())
             o["msg_id"] = await self._send(text)
             o["g_msg_id"] = await self._group(text)
             self._save()
@@ -647,7 +649,7 @@ class QxRuleBot:
         o = self.order
         if not o or o["status"] != "PENDING" or o.get("stage") != "armed":
             return
-        if self.p3 and self._daily_stop_active(now):
+        if self.p3 and self.daily_stop_blocks and self._daily_stop_active(now):
             await self._close_order("未進場失效", "今天已達單日虧損上限")
             return
         m15 = await self._fetch_bars("15m", 300)
@@ -705,7 +707,7 @@ class QxRuleBot:
                                f"倉位：打到 SL 虧帳戶 {self.risk_pct:g}%（名目約帳戶 {o['notional_pct']:.0f}%，"
                                f"{o['leverage']}x 保證金約 {o['margin_pct']:.1f}%）\n"
                                f"最高槓桿 {lev}x（逐倉，超過可能在 SL 前爆倉）\n"
-                               f"最晚持有到 {fmt_t(now + o.get('hold_h', HOLD_HOURS) * H)}")
+                               f"最晚持有到 {fmt_t(now + o.get('hold_h', HOLD_HOURS) * H)}" + self._dstop_note())
         else:
             o.update(status="ACTIVE", filled=now)
             self._save()
@@ -828,6 +830,12 @@ class QxRuleBot:
     def _daily_stop_active(self, now):
         return bool(self.daily_loss_limit_pct) and self._realized_today(now) <= -self.daily_loss_limit_pct + 1e-9
 
+    def _dstop_note(self):
+        """單日虧損到上限但設定成照發訊號時，預告／進場卡多加一行提醒"""
+        if self.daily_stop_blocks or not self._daily_stop_active(self.now()):
+            return ""
+        return f"\n⚠️ 今天已虧 {self._realized_today(self.now()):+.2f}%（超過單日上限 {self.daily_loss_limit_pct:g}%），照原規則應停手"
+
     async def _after_leg(self, t):
         """有一段已實現後：當天虧損到上限 → 通知一次，當天不再開新單（在場內的單照原本 SL／TP）"""
         if not self.daily_loss_limit_pct:
@@ -837,8 +845,12 @@ class QxRuleBot:
         if self._daily_stop_active(now) and self.last_dstop_day != day:
             self.last_dstop_day = day
             self._save()
-            text = (f"🧯 {self._coin()} 今天已實現虧損 {self._realized_today(now):+.2f}%（美西 {day[5:].replace('-', '/')}），"
-                    f"今天不再開新單；在場內的單照原本 SL／TP")
+            if self.daily_stop_blocks:
+                text = (f"🧯 {self._coin()} 今天已實現虧損 {self._realized_today(now):+.2f}%（美西 {day[5:].replace('-', '/')}），"
+                        f"今天不再開新單；在場內的單照原本 SL／TP")
+            else:
+                text = (f"🧯 {self._coin()} 今天已實現虧損 {self._realized_today(now):+.2f}%（美西 {day[5:].replace('-', '/')}），"
+                        f"已達單日上限 {self.daily_loss_limit_pct:g}%；訊號照發，照原規則今天應該停手，請自己斟酌")
             await self._send(text)
             await self._group(text)
 

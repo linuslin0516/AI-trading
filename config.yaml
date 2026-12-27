@@ -179,6 +179,7 @@ qx_rule_bot:
     # 回放 11/14–12/23：ETH 舊 25 筆 +5.2R → 新 34 筆 +17.0R；SOL 舊 10 筆 +3.4R → 新 20 筆 +10.2R
     - {symbol: ETHUSDT, role: 參考, state_file: data/qx_rule_bot_ETHUSDT.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 1.0, daily_loss_limit_pct: 2.0}
     - {symbol: SOLUSDT, role: 參考, state_file: data/qx_rule_bot_SOLUSDT.json, profile: trend4h_p3, require_q_agree: true, risk_pct: 1.0, daily_loss_limit_pct: 2.0}
+  daily_stop_mode: warn    # 2026-12-27 Linus：單日虧到上限只提醒、訊號照發（block＝當天停手）
   risk_pct: 1.0            # 建議每筆最多虧帳戶的幾 %；訊號會換算成「保證金放帳戶的幾 %」
   leverage: 20             # 只影響要放多少保證金；止損太接近強平時，訊號會提醒降槓桿
   min_stop_pct: 0.3        # 止損距離至少是價格的 0.3%
